@@ -18,7 +18,9 @@ pub const SKYBLUR_COLLECTION: &str = "uk.skyblur.post";
 #[serde(tag = "type")]
 pub enum QueuedEventType {
     #[serde(rename = "app.bsky.feed.post")]
-    Post(PostCreateEvent),
+    Post(Box<PostCreateEvent>),
+    #[serde(rename = "app.bsky.feed.repost")]
+    Repost(RepostCreateEvent),
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -27,6 +29,17 @@ pub struct PostCreateEvent {
     pub time_us: u64,
     pub rkey: String,
     pub record: PostRecord,
+}
+
+/// A pure repost (`app.bsky.feed.repost`). The reposted post is referenced by
+/// `subject_uri`; the repost action itself is identified by the commit's
+/// `(did, rkey)` pair.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct RepostCreateEvent {
+    pub did: String,
+    pub time_us: u64,
+    pub rkey: String,
+    pub subject_uri: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -370,6 +383,35 @@ impl PostCreateEvent {
     }
 }
 
+/// The wire format of an `app.bsky.feed.repost` record, used only to read the
+/// subject reference in [`RepostCreateEvent::from_commit`].
+#[derive(serde::Deserialize)]
+struct RepostWire {
+    subject: StrongRef,
+}
+
+impl RepostCreateEvent {
+    pub fn from_commit(
+        did: &str,
+        time_us: u64,
+        commit: &atproto_jetstream::JetstreamEventCommit,
+    ) -> anyhow::Result<Self> {
+        let wire: RepostWire = serde_json::from_value(commit.record.clone())
+            .map_err(|e| anyhow::anyhow!("Invalid repost record: {}", e))?;
+
+        if wire.subject.uri.is_empty() {
+            return Err(anyhow::anyhow!("Invalid repost record: empty subject URI"));
+        }
+
+        Ok(Self {
+            did: did.to_string(),
+            time_us,
+            rkey: commit.rkey.clone(),
+            subject_uri: wire.subject.uri,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,14 +532,79 @@ mod tests {
             &commit_with_record(skyblur_record_json()),
         )?;
 
-        let json = serde_json::to_value(QueuedEventType::Post(event))?;
+        let json = serde_json::to_value(QueuedEventType::Post(Box::new(event)))?;
         let back: QueuedEventType = serde_json::from_value(json)?;
 
-        let QueuedEventType::Post(post) = back;
+        let QueuedEventType::Post(post) = back else {
+            panic!("expected a Post event");
+        };
         assert!(
             post.record
                 .skyblur
                 .is_some_and(|meta| matches!(meta.visibility, SkyblurVisibility::Public))
+        );
+        Ok(())
+    }
+
+    fn repost_record_json() -> serde_json::Value {
+        serde_json::json!({
+            "$type": "app.bsky.feed.repost",
+            "subject": {
+                "cid": "bafyreib",
+                "uri": "at://did:plc:abc/app.bsky.feed.post/3much6qlnokok",
+            },
+            "createdAt": "2026-08-30T13:01:41.190Z",
+        })
+    }
+
+    #[test]
+    fn repost_from_commit_extracts_subject() -> anyhow::Result<()> {
+        let event = RepostCreateEvent::from_commit(
+            "did:plc:reposter",
+            1,
+            &commit_with_record(repost_record_json()),
+        )?;
+
+        assert_eq!(event.did, "did:plc:reposter");
+        assert_eq!(event.rkey, "3much6qlnokok");
+        assert_eq!(
+            event.subject_uri,
+            "at://did:plc:abc/app.bsky.feed.post/3much6qlnokok"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repost_from_commit_rejects_missing_subject() {
+        let result = RepostCreateEvent::from_commit(
+            "did:plc:reposter",
+            1,
+            &commit_with_record(serde_json::json!({
+                "$type": "app.bsky.feed.repost",
+                "createdAt": "2026-08-30T13:01:41.190Z",
+            })),
+        );
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn repost_roundtrips_through_queue_json() -> anyhow::Result<()> {
+        let event = RepostCreateEvent::from_commit(
+            "did:plc:reposter",
+            1,
+            &commit_with_record(repost_record_json()),
+        )?;
+
+        let json = serde_json::to_value(QueuedEventType::Repost(event))?;
+        let back: QueuedEventType = serde_json::from_value(json)?;
+
+        let QueuedEventType::Repost(repost) = back else {
+            panic!("expected a Repost event");
+        };
+        assert_eq!(
+            repost.subject_uri,
+            "at://did:plc:abc/app.bsky.feed.post/3much6qlnokok"
         );
         Ok(())
     }

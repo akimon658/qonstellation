@@ -1,0 +1,12 @@
+{
+  "db_name": "MySQL",
+  "query": "INSERT INTO processed_reposts (did, rkey) VALUES (?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "1c4f90870d393e45471fa58999f64a6a418e1de717efe1e1ce3429670184e61f"
+}

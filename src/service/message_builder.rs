@@ -5,6 +5,7 @@ use atproto_record::aturi::ATURI;
 
 use crate::app_config::config::Config;
 use crate::database::DbPool;
+use crate::model::bluesky_types::{get_bluesky_post_url, get_bluesky_post_url_from_str};
 use crate::model::post_event::{Facet, FacetFeature, PostEmbed, PostRecord, SkyblurVisibility};
 use crate::repository;
 use crate::service::skyblur;
@@ -188,20 +189,6 @@ fn append_url(text: &mut String, url: &str) {
 
 fn get_traq_message_url(traq_base_url: &str, message_id: &str) -> String {
     format!("{traq_base_url}/messages/{message_id}")
-}
-
-fn get_bluesky_post_url(uri: &ATURI) -> String {
-    format!(
-        "https://bsky.app/profile/{}/post/{}",
-        uri.authority, uri.record_key
-    )
-}
-
-fn get_bluesky_post_url_from_str(resource_uri: &str) -> anyhow::Result<String> {
-    let uri =
-        ATURI::from_str(resource_uri).map_err(|e| anyhow::anyhow!("Invalid post URI: {e}"))?;
-
-    Ok(get_bluesky_post_url(&uri))
 }
 
 async fn get_latest_message_id(
