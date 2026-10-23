@@ -1,0 +1,31 @@
+{
+  "db_name": "MySQL",
+  "query": "SELECT rkey FROM processed_reposts WHERE did = ? AND rkey = ?",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "rkey",
+        "type_info": {
+          "type": "VarString",
+          "flags": "NOT_NULL | PRIMARY_KEY | BINARY | NO_DEFAULT_VALUE",
+          "collation": 45,
+          "max_size": 2048
+        },
+        "origin": {
+          "Table": {
+            "table": "qonstellation.processed_reposts",
+            "name": "rkey"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "66feb014e860bc43c4efb259b182478da348386e4a42024ac44ee5f8792e4522"
+}

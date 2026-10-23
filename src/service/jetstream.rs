@@ -9,7 +9,7 @@ use tracing::{error, info, warn};
 use crate::app_config::config::Config;
 use crate::database::DbPool;
 use crate::model::bluesky_types::build_at_proto_uri;
-use crate::model::post_event::{PostCreateEvent, QueuedEventType};
+use crate::model::post_event::{PostCreateEvent, QueuedEventType, RepostCreateEvent};
 use crate::repository::queued_event;
 use crate::repository::system_state;
 use crate::repository::user;
@@ -120,7 +120,10 @@ pub async fn start(
                 compression: false,
                 zstd_dictionary_location: String::new(),
                 jetstream_hostname: endpoint.to_string(),
-                collections: vec!["app.bsky.feed.post".to_string()],
+                collections: vec![
+                    "app.bsky.feed.post".to_string(),
+                    "app.bsky.feed.repost".to_string(),
+                ],
                 dids: dids.clone(),
                 max_message_size_bytes: None,
                 cursor,
@@ -258,56 +261,66 @@ impl EventHandler for JetstreamEventHandler {
                 commit,
                 ..
             } => {
-                if commit.operation != "create" || commit.collection != "app.bsky.feed.post" {
+                if commit.operation != "create" {
                     self.cursor_saver.save(*time_us as i64).await?;
                     return Ok(());
                 }
 
-                let post_event = match PostCreateEvent::from_commit(did, *time_us, commit) {
-                    Ok(post_event) => post_event,
-                    Err(e) => {
-                        warn!("Invalid record: {}", e);
-                        self.cursor_saver.save(*time_us as i64).await?;
-                        return Ok(());
-                    }
-                };
-                let at_proto_uri = build_at_proto_uri(did, &commit.rkey);
+                match commit.collection.as_str() {
+                    "app.bsky.feed.post" => {
+                        let post_event = match PostCreateEvent::from_commit(did, *time_us, commit) {
+                            Ok(post_event) => post_event,
+                            Err(e) => {
+                                warn!("Invalid record: {}", e);
+                                self.cursor_saver.save(*time_us as i64).await?;
+                                return Ok(());
+                            }
+                        };
+                        let at_proto_uri = build_at_proto_uri(did, &commit.rkey);
 
-                match self
-                    .bluesky_client
-                    .is_self_thread(&post_event.record.reply, did)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        warn!(
-                            "Skipping post {} because it is not a self thread",
-                            at_proto_uri
-                        );
-                        self.cursor_saver.save(*time_us as i64).await?;
-                        return Ok(());
+                        match self
+                            .bluesky_client
+                            .is_self_thread(&post_event.record.reply, did)
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                warn!(
+                                    "Skipping post {} because it is not a self thread",
+                                    at_proto_uri
+                                );
+                                self.cursor_saver.save(*time_us as i64).await?;
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                // Transient Bluesky failure: don't advance the cursor so
+                                // this event is replayed, and return Err without killing
+                                // the connection (the outer loop reconnects on fatal errors).
+                                error!("Error checking self thread: {}", e);
+                                return Err(e);
+                            }
+                        }
+
+                        self.enqueue_event(&QueuedEventType::Post(Box::new(post_event)))
+                            .await?;
                     }
-                    Err(e) => {
-                        // Transient Bluesky failure: don't advance the cursor so
-                        // this event is replayed, and return Err without killing
-                        // the connection (the outer loop reconnects on fatal errors).
-                        error!("Error checking self thread: {}", e);
-                        return Err(e);
+                    "app.bsky.feed.repost" => {
+                        let repost_event =
+                            match RepostCreateEvent::from_commit(did, *time_us, commit) {
+                                Ok(repost_event) => repost_event,
+                                Err(e) => {
+                                    warn!("Invalid record: {}", e);
+                                    self.cursor_saver.save(*time_us as i64).await?;
+                                    return Ok(());
+                                }
+                            };
+
+                        self.enqueue_event(&QueuedEventType::Repost(repost_event))
+                            .await?;
                     }
+                    _ => {}
                 }
 
-                let event_type = QueuedEventType::Post(post_event);
-                let json = serde_json::to_value(&event_type).map_err(|e| {
-                    error!("Error handling Jetstream event: {}", e);
-                    anyhow::anyhow!("Failed to serialize event: {}", e)
-                })?;
-                queued_event::add_queued_event(&self.pool, &json)
-                    .await
-                    .map_err(|e| {
-                        error!("Error handling Jetstream event: {}", e);
-                        e
-                    })?;
-                self.notify.notify_one();
                 self.cursor_saver.save(*time_us as i64).await?;
                 Ok(())
             }
@@ -322,5 +335,22 @@ impl EventHandler for JetstreamEventHandler {
 
     fn handler_id(&self) -> &str {
         "qonstellation_jetstream_handler"
+    }
+}
+
+impl JetstreamEventHandler {
+    async fn enqueue_event(&self, event: &QueuedEventType) -> anyhow::Result<()> {
+        let json = serde_json::to_value(event).map_err(|e| {
+            error!("Error handling Jetstream event: {}", e);
+            anyhow::anyhow!("Failed to serialize event: {}", e)
+        })?;
+        queued_event::add_queued_event(&self.pool, &json)
+            .await
+            .map_err(|e| {
+                error!("Error handling Jetstream event: {}", e);
+                e
+            })?;
+        self.notify.notify_one();
+        Ok(())
     }
 }

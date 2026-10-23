@@ -1,5 +1,8 @@
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
+
+use atproto_record::aturi::ATURI;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
@@ -7,8 +10,10 @@ use uuid::Uuid;
 
 use crate::app_config::config::Config;
 use crate::database::DbPool;
-use crate::model::bluesky_types::build_at_proto_uri;
-use crate::model::post_event::{MediaEmbed, PostEmbed, QueuedEventType};
+use crate::model::bluesky_types::{build_at_proto_uri, get_bluesky_post_url};
+use crate::model::post_event::{
+    MediaEmbed, PostCreateEvent, PostEmbed, QueuedEventType, RepostCreateEvent,
+};
 use crate::repository;
 use crate::service::{bluesky_client, file_uploader, message_builder};
 
@@ -151,8 +156,23 @@ impl Worker {
         let event_type: QueuedEventType = serde_json::from_value(event.event_json.clone())
             .map_err(|e| anyhow::anyhow!("Failed to parse queued event: {}", e))?;
 
-        let QueuedEventType::Post(post_event) = event_type;
+        match event_type {
+            QueuedEventType::Post(post_event) => {
+                self.process_post_event(&post_event, event.id, bluesky_client)
+                    .await
+            }
+            QueuedEventType::Repost(repost_event) => {
+                self.process_repost_event(&repost_event, event.id).await
+            }
+        }
+    }
 
+    async fn process_post_event(
+        &self,
+        post_event: &PostCreateEvent,
+        event_id: i64,
+        bluesky_client: &bluesky_client::BlueskyClient,
+    ) -> anyhow::Result<bool> {
         let did = &post_event.did;
         let rkey = &post_event.rkey;
         let record = &post_event.record;
@@ -168,9 +188,9 @@ impl Worker {
                 {
                     warn!(
                         "No user setting found for DID {}, dropping event {}",
-                        did, event.id
+                        did, event_id
                     );
-                    repository::queued_event::delete_queued_event(&self.pool, event.id).await?;
+                    repository::queued_event::delete_queued_event(&self.pool, event_id).await?;
                     return Ok(true);
                 }
                 Err(e) => {
@@ -189,7 +209,7 @@ impl Worker {
             repository::post::get_traq_message_id_by_at_proto_uri(&self.pool, &at_proto_uri).await
         {
             warn!("Post already exists: {}", at_proto_uri);
-            repository::queued_event::delete_queued_event(&self.pool, event.id).await?;
+            repository::queued_event::delete_queued_event(&self.pool, event_id).await?;
             return Ok(true);
         }
 
@@ -285,7 +305,87 @@ impl Worker {
 
         info!("Posted to traQ: message_id={}", traq_message_id);
 
-        repository::queued_event::delete_queued_event(&self.pool, event.id).await?;
+        repository::queued_event::delete_queued_event(&self.pool, event_id).await?;
+        Ok(true)
+    }
+
+    async fn process_repost_event(
+        &self,
+        repost_event: &RepostCreateEvent,
+        event_id: i64,
+    ) -> anyhow::Result<bool> {
+        let did = &repost_event.did;
+        let rkey = &repost_event.rkey;
+
+        let (user_id, target_channel_id) =
+            match repository::user::get_user_setting_by_did(&self.pool, did).await {
+                Ok(setting) => setting,
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<sqlx::Error>(),
+                        Some(sqlx::Error::RowNotFound)
+                    ) =>
+                {
+                    warn!(
+                        "No user setting found for DID {}, dropping event {}",
+                        did, event_id
+                    );
+                    repository::queued_event::delete_queued_event(&self.pool, event_id).await?;
+                    return Ok(true);
+                }
+                Err(e) => {
+                    // Transient DB error: retry without deleting.
+                    return Err(anyhow::anyhow!(
+                        "Failed to load user setting for {}: {}",
+                        did,
+                        e
+                    ));
+                }
+            };
+
+        if repository::repost::exists(&self.pool, did, rkey).await? {
+            warn!("Repost already processed: {}/{}", did, rkey);
+            repository::queued_event::delete_queued_event(&self.pool, event_id).await?;
+            return Ok(true);
+        }
+
+        let subject_uri = match ATURI::from_str(&repost_event.subject_uri) {
+            Ok(uri) if uri.collection == "app.bsky.feed.post" => uri,
+            Ok(uri) => {
+                warn!(
+                    "Skipping repost {}: unsupported subject collection {}",
+                    repost_event.subject_uri, uri.collection
+                );
+                repository::queued_event::delete_queued_event(&self.pool, event_id).await?;
+                return Ok(true);
+            }
+            Err(e) => {
+                warn!(
+                    "Skipping repost with invalid subject URI {}: {}",
+                    repost_event.subject_uri, e
+                );
+                repository::queued_event::delete_queued_event(&self.pool, event_id).await?;
+                return Ok(true);
+            }
+        };
+
+        let access_token = repository::user::get_user_access_token(&self.pool, user_id).await?;
+        let url = get_bluesky_post_url(&subject_uri);
+
+        let traq_message_id = post_to_traq(
+            &self.http_client,
+            &self.config,
+            &target_channel_id.to_string(),
+            &url,
+            &access_token,
+        )
+        .await?;
+
+        repository::repost::insert(&self.pool, did, rkey).await?;
+
+        info!("Posted repost to traQ: message_id={}", traq_message_id);
+
+        repository::queued_event::delete_queued_event(&self.pool, event_id).await?;
         Ok(true)
     }
 
