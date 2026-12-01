@@ -29,14 +29,14 @@ pub fn create_token(user_id: &str, secret: &[u8]) -> anyhow::Result<String> {
     Ok(encode(
         &Header::new(Algorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(secret),
+        &EncodingKey::from_secret(secret)?,
     )?)
 }
 
 pub fn verify_token(token: &str, secret: &[u8]) -> anyhow::Result<String> {
     let decoded = decode::<Claims>(
         token,
-        &DecodingKey::from_secret(secret),
+        &DecodingKey::from_secret(secret)?,
         &Validation::new(Algorithm::HS256),
     )?;
 
@@ -63,4 +63,36 @@ pub fn build_session_cookie(token: &str) -> Cookie<'static> {
         .same_site(SameSite::Lax)
         .path("/")
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_and_verifies_token() -> anyhow::Result<()> {
+        let secret = b"test-secret-key";
+        let token = create_token("user-123", secret)?;
+        let user_id = verify_token(&token, secret)?;
+
+        assert_eq!(user_id, "user-123");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_token_with_wrong_secret() -> anyhow::Result<()> {
+        let token = create_token("user-123", b"secret-a")?;
+
+        assert!(verify_token(&token, b"secret-b").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_empty_secret() -> anyhow::Result<()> {
+        assert!(create_token("user-123", b"").is_err());
+
+        let token = create_token("user-123", b"valid-secret")?;
+        assert!(verify_token(&token, b"").is_err());
+        Ok(())
+    }
 }
