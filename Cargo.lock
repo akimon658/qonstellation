@@ -219,27 +219,6 @@ dependencies = [
 
 [[package]]
 name = "atrium-api"
-version = "0.25.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e04c38c6bfc922a7950a13ad52f8d21bee77020b90e822364c7ec8625c4cd403"
-dependencies = [
- "atrium-common",
- "atrium-xrpc",
- "chrono",
- "http",
- "ipld-core",
- "langtag",
- "regex",
- "serde",
- "serde_bytes",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "trait-variant",
-]
-
-[[package]]
-name = "atrium-api"
 version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0b9945dc5f78b415822cd89a5b5823da949df1c6b698fcd3f9aa3a6f6631d92"
@@ -451,12 +430,12 @@ dependencies = [
 
 [[package]]
 name = "bsky-sdk"
-version = "0.1.24"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e3bc207e44975454fd3339789a8137161cccd73ef9414e52f7e9f95e4cb0a9a"
+checksum = "004fd2f1c4c074449e6457ed632f597ead676181324893fb80f81e071a85d54c"
 dependencies = [
  "anyhow",
- "atrium-api 0.25.8",
+ "atrium-api",
  "atrium-xrpc-client",
  "chrono",
  "regex",
@@ -2623,7 +2602,7 @@ dependencies = [
  "atproto-identity 0.14.5",
  "atproto-jetstream",
  "atproto-record",
- "atrium-api 0.26.0",
+ "atrium-api",
  "axum",
  "base64 0.23.1",
  "bsky-sdk",
