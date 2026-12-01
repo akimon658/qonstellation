@@ -6,8 +6,10 @@ mod repository;
 mod service;
 mod web;
 
+use anyhow::anyhow;
 use atproto_jetstream::CancellationToken;
 use reqwest::Client;
+use rustls::crypto::aws_lc_rs;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::{
@@ -29,6 +31,10 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
+
+    aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| anyhow!("Failed to install default rustls CryptoProvider"))?;
 
     info!("Starting Qonstellation...");
 
