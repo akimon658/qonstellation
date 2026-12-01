@@ -37,7 +37,7 @@ services:
         condition: service_healthy
 
   traq_ui:
-    image: ghcr.io/traptitech/traq-ui:3.33.5
+    image: ghcr.io/traptitech/traq-ui:3.34.9
     restart: unless-stopped
     volumes:
       - type: volume
