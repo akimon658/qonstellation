@@ -23,7 +23,9 @@ image = { default-features = false, features = [
   "png",
   "webp",
 ], version = "0.25.10" }
-jsonwebtoken = "12.0.0"
+jsonwebtoken = { default-features = false, features = [
+  "rust_crypto",
+], version = "12.0.0" }
 maud = { features = ["axum"], version = "0.27.0" }
 oauth2 = { default-features = false, features = [
   "native-tls",
