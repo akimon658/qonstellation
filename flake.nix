@@ -20,7 +20,7 @@
       {
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "qonstellation";
-          version = "0.9.1";
+          version = "0.10.0";
 
           src = pkgs.lib.fileset.toSource {
             root = ./.;
