@@ -5,15 +5,25 @@ use axum::http::{
 };
 use axum::response::{IntoResponse, Redirect, Response};
 use oauth2::basic::BasicClient;
+use oauth2::reqwest::{Client as OAuthHttpClient, Error as OAuthHttpClientError, redirect::Policy};
 use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, ClientSecret, RedirectUrl, TokenResponse, TokenUrl,
 };
 use serde::Deserialize;
 use std::sync::Arc;
+use tokio::sync::OnceCell;
 
 use crate::AppState;
 use crate::repository::user;
 use crate::web::middleware::auth;
+
+static OAUTH_HTTP_CLIENT: OnceCell<OAuthHttpClient> = OnceCell::const_new();
+
+async fn oauth_http_client() -> Result<&'static OAuthHttpClient, OAuthHttpClientError> {
+    OAUTH_HTTP_CLIENT
+        .get_or_try_init(|| async { OAuthHttpClient::builder().redirect(Policy::none()).build() })
+        .await
+}
 
 #[derive(Deserialize)]
 pub struct CallbackQuery {
@@ -68,9 +78,17 @@ pub async fn handler(
         .set_token_uri(token_url)
         .set_redirect_uri(redirect_url);
 
+    let oauth_http_client = match oauth_http_client().await {
+        Ok(client) => client,
+        Err(e) => {
+            tracing::error!("Failed to build OAuth HTTP client: {}", e);
+            return (StatusCode::INTERNAL_SERVER_ERROR, "OAuth client error").into_response();
+        }
+    };
+
     let token_result = match oauth_client
         .exchange_code(AuthorizationCode::new(query.code))
-        .request_async(&state.http_client)
+        .request_async(oauth_http_client)
         .await
     {
         Ok(token) => token,
