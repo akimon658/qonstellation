@@ -12,10 +12,20 @@
 //! serde struct matching the lexicon suffices). Other visibilities require
 //! authentication or a password and are intentionally not fetched.
 
+use std::time::Duration;
+
+use atproto_identity::{
+    plc,
+    reqwest::{Client as IdentityHttpClient, redirect::Policy},
+    web,
+};
+use tokio::sync::OnceCell;
+
 use crate::model::post_event::{SKYBLUR_COLLECTION, SkyblurMeta};
-use atproto_identity::{plc, web};
 
 const SKYBLUR_POST_PAGE_BASE: &str = "https://skyblur.uk/post";
+
+static IDENTITY_HTTP_CLIENT: OnceCell<IdentityHttpClient> = OnceCell::const_new();
 
 /// Subset of the `uk.skyblur.post` record value we care about.
 ///
@@ -105,7 +115,21 @@ pub fn convert_brackets_to_traq_spoiler(text: &str) -> String {
     output
 }
 
-async fn resolve_pds_endpoint(http_client: &reqwest::Client, did: &str) -> anyhow::Result<String> {
+async fn identity_http_client() -> anyhow::Result<&'static IdentityHttpClient> {
+    IDENTITY_HTTP_CLIENT
+        .get_or_try_init(|| async {
+            IdentityHttpClient::builder()
+                .redirect(Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| anyhow::anyhow!("Failed to build DID resolution HTTP client: {e}"))
+        })
+        .await
+}
+
+async fn resolve_pds_endpoint(did: &str) -> anyhow::Result<String> {
+    let http_client = identity_http_client().await?;
+
     let doc = if did.starts_with("did:plc:") {
         plc::query(http_client, "plc.directory", did)
             .await
@@ -131,7 +155,7 @@ pub async fn fetch_public_original_text(
     http_client: &reqwest::Client,
     meta: &SkyblurMeta,
 ) -> anyhow::Result<String> {
-    let pds = resolve_pds_endpoint(http_client, &meta.repo).await?;
+    let pds = resolve_pds_endpoint(&meta.repo).await?;
 
     let output: GetRecordOutput = http_client
         .get(format!("{pds}/xrpc/com.atproto.repo.getRecord"))
