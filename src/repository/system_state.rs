@@ -24,3 +24,14 @@ pub async fn save_jetstream_cursor(pool: &DbPool, cursor: i64) -> anyhow::Result
 
     Ok(())
 }
+
+pub async fn delete_jetstream_cursor(pool: &DbPool) -> anyhow::Result<()> {
+    sqlx::query!(
+        "DELETE FROM system_states WHERE `key` = ?",
+        JETSTREAM_CURSOR_KEY
+    )
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
