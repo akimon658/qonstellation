@@ -1,3 +1,4 @@
+use atproto_jetstream::CommitEvent;
 use atproto_record::aturi::ATURI;
 use atrium_api::app::bsky::embed::images::Image as AtriumImage;
 use atrium_api::app::bsky::embed::record::Main as AtriumRecordMain;
@@ -26,7 +27,6 @@ pub enum QueuedEventType {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct PostCreateEvent {
     pub did: String,
-    pub time_us: u64,
     pub rkey: String,
     pub record: PostRecord,
 }
@@ -37,7 +37,6 @@ pub struct PostCreateEvent {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct RepostCreateEvent {
     pub did: String,
-    pub time_us: u64,
     pub rkey: String,
     pub subject_uri: String,
 }
@@ -350,15 +349,15 @@ struct SkyblurWire {
 }
 
 impl PostCreateEvent {
-    pub fn from_commit(
-        did: &str,
-        time_us: u64,
-        commit: &atproto_jetstream::JetstreamEventCommit,
-    ) -> anyhow::Result<Self> {
-        let atrium_record: AtriumPostRecord = serde_json::from_value(commit.record.clone())
+    pub fn from_commit(commit: &CommitEvent) -> anyhow::Result<Self> {
+        let raw_record = commit
+            .record
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Invalid post record: missing record body"))?;
+        let atrium_record: AtriumPostRecord = serde_json::from_value(raw_record.clone())
             .map_err(|e| anyhow::anyhow!("Invalid post record: {}", e))?;
         let mut record = PostRecord::from(&atrium_record);
-        let wire: SkyblurWire = serde_json::from_value(commit.record.clone())
+        let wire: SkyblurWire = serde_json::from_value(raw_record.clone())
             .map_err(|e| anyhow::anyhow!("Invalid post record: {}", e))?;
         record.skyblur = match (wire.uri, wire.visibility) {
             (Some(uri), Some(visibility)) => Some(
@@ -375,8 +374,7 @@ impl PostCreateEvent {
         };
 
         Ok(Self {
-            did: did.to_string(),
-            time_us,
+            did: commit.did.clone(),
             rkey: commit.rkey.clone(),
             record,
         })
@@ -391,12 +389,12 @@ struct RepostWire {
 }
 
 impl RepostCreateEvent {
-    pub fn from_commit(
-        did: &str,
-        time_us: u64,
-        commit: &atproto_jetstream::JetstreamEventCommit,
-    ) -> anyhow::Result<Self> {
-        let wire: RepostWire = serde_json::from_value(commit.record.clone())
+    pub fn from_commit(commit: &CommitEvent) -> anyhow::Result<Self> {
+        let raw_record = commit
+            .record
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Invalid repost record: missing record body"))?;
+        let wire: RepostWire = serde_json::from_value(raw_record.clone())
             .map_err(|e| anyhow::anyhow!("Invalid repost record: {}", e))?;
 
         if wire.subject.uri.is_empty() {
@@ -404,8 +402,7 @@ impl RepostCreateEvent {
         }
 
         Ok(Self {
-            did: did.to_string(),
-            time_us,
+            did: commit.did.clone(),
             rkey: commit.rkey.clone(),
             subject_uri: wire.subject.uri,
         })
@@ -415,17 +412,32 @@ impl RepostCreateEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atproto_jetstream::JetstreamEventCommit;
+    use atproto_jetstream::Operation;
 
-    fn commit_with_record(record: serde_json::Value) -> JetstreamEventCommit {
-        JetstreamEventCommit {
+    fn commit_with_record(
+        did: &str,
+        collection: &str,
+        record: Option<serde_json::Value>,
+    ) -> CommitEvent {
+        CommitEvent {
+            seq: 1,
+            did: did.to_string(),
+            time: "2026-08-30T13:01:41.190000Z".to_string(),
             rev: "rev".to_string(),
-            operation: "create".to_string(),
-            collection: "app.bsky.feed.post".to_string(),
+            operation: Operation::Create,
+            collection: collection.to_string(),
             rkey: "3much6qlnokok".to_string(),
-            cid: "cid".to_string(),
+            cid: Some("cid".to_string()),
             record,
         }
+    }
+
+    fn post_commit(did: &str, record: serde_json::Value) -> CommitEvent {
+        commit_with_record(did, "app.bsky.feed.post", Some(record))
+    }
+
+    fn repost_commit(did: &str, record: serde_json::Value) -> CommitEvent {
+        commit_with_record(did, "app.bsky.feed.repost", Some(record))
     }
 
     fn skyblur_record_json() -> serde_json::Value {
@@ -442,11 +454,10 @@ mod tests {
 
     #[test]
     fn from_commit_extracts_skyblur_meta() -> anyhow::Result<()> {
-        let event = PostCreateEvent::from_commit(
+        let event = PostCreateEvent::from_commit(&post_commit(
             "did:plc:iba6craltg5onugrgwcwfizi",
-            1,
-            &commit_with_record(skyblur_record_json()),
-        )?;
+            skyblur_record_json(),
+        ))?;
 
         assert_eq!(
             event.record.skyblur,
@@ -461,30 +472,39 @@ mod tests {
 
     #[test]
     fn from_commit_without_skyblur_yields_none() -> anyhow::Result<()> {
-        let event = PostCreateEvent::from_commit(
+        let event = PostCreateEvent::from_commit(&post_commit(
             "did:plc:abc",
-            1,
-            &commit_with_record(serde_json::json!({
+            serde_json::json!({
                 "text": "plain post",
                 "createdAt": "2026-08-30T13:01:41.190Z",
-            })),
-        )?;
+            }),
+        ))?;
 
         assert!(event.record.skyblur.is_none());
         Ok(())
     }
 
     #[test]
-    fn from_commit_rejects_half_present_skyblur() -> anyhow::Result<()> {
-        let result = PostCreateEvent::from_commit(
+    fn from_commit_rejects_missing_record() {
+        let result = PostCreateEvent::from_commit(&commit_with_record(
             "did:plc:abc",
-            1,
-            &commit_with_record(serde_json::json!({
+            "app.bsky.feed.post",
+            None,
+        ));
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn from_commit_rejects_half_present_skyblur() -> anyhow::Result<()> {
+        let result = PostCreateEvent::from_commit(&post_commit(
+            "did:plc:abc",
+            serde_json::json!({
                 "text": "broken post",
                 "createdAt": "2026-08-30T13:01:41.190Z",
                 "uk.skyblur.post.uri": "at://did:plc:abc/uk.skyblur.post/xyz",
-            })),
-        );
+            }),
+        ));
 
         assert!(result.is_err());
         Ok(())
@@ -492,16 +512,15 @@ mod tests {
 
     #[test]
     fn from_commit_rejects_invalid_skyblur_uri() -> anyhow::Result<()> {
-        let result = PostCreateEvent::from_commit(
+        let result = PostCreateEvent::from_commit(&post_commit(
             "did:plc:abc",
-            1,
-            &commit_with_record(serde_json::json!({
+            serde_json::json!({
                 "text": "broken post",
                 "createdAt": "2026-08-30T13:01:41.190Z",
                 "uk.skyblur.post.uri": "not-an-at-uri",
                 "uk.skyblur.post.visibility": "public",
-            })),
-        );
+            }),
+        ));
 
         assert!(result.is_err());
         Ok(())
@@ -509,16 +528,15 @@ mod tests {
 
     #[test]
     fn from_commit_rejects_non_skyblur_collection_uri() -> anyhow::Result<()> {
-        let result = PostCreateEvent::from_commit(
+        let result = PostCreateEvent::from_commit(&post_commit(
             "did:plc:abc",
-            1,
-            &commit_with_record(serde_json::json!({
+            serde_json::json!({
                 "text": "broken post",
                 "createdAt": "2026-08-30T13:01:41.190Z",
                 "uk.skyblur.post.uri": "at://did:plc:abc/app.bsky.feed.post/xyz",
                 "uk.skyblur.post.visibility": "public",
-            })),
-        );
+            }),
+        ));
 
         assert!(result.is_err());
         Ok(())
@@ -526,11 +544,10 @@ mod tests {
 
     #[test]
     fn skyblur_meta_roundtrips_through_queue_json() -> anyhow::Result<()> {
-        let event = PostCreateEvent::from_commit(
+        let event = PostCreateEvent::from_commit(&post_commit(
             "did:plc:iba6craltg5onugrgwcwfizi",
-            1,
-            &commit_with_record(skyblur_record_json()),
-        )?;
+            skyblur_record_json(),
+        ))?;
 
         let json = serde_json::to_value(QueuedEventType::Post(Box::new(event)))?;
         let back: QueuedEventType = serde_json::from_value(json)?;
@@ -543,6 +560,36 @@ mod tests {
                 .skyblur
                 .is_some_and(|meta| matches!(meta.visibility, SkyblurVisibility::Public))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn jetstream_v1_queued_events_with_time_us_deserialize() -> anyhow::Result<()> {
+        let jetstream_v1_post = serde_json::json!({
+            "type": "app.bsky.feed.post",
+            "did": "did:plc:abc",
+            "time_us": 1787147511584684u64,
+            "rkey": "3much6qlnokok",
+            "record": {
+                "text": "jetstream v1 post",
+                "facets": null,
+                "reply": null,
+                "embed": null,
+                "skyblur": null,
+            },
+        });
+        let back_post: QueuedEventType = serde_json::from_value(jetstream_v1_post)?;
+        assert!(matches!(back_post, QueuedEventType::Post(_)));
+
+        let jetstream_v1_repost = serde_json::json!({
+            "type": "app.bsky.feed.repost",
+            "did": "did:plc:reposter",
+            "time_us": 1787147511584684u64,
+            "rkey": "3much6qlnokok",
+            "subject_uri": "at://did:plc:abc/app.bsky.feed.post/3much6qlnokok",
+        });
+        let back_repost: QueuedEventType = serde_json::from_value(jetstream_v1_repost)?;
+        assert!(matches!(back_repost, QueuedEventType::Repost(_)));
         Ok(())
     }
 
@@ -559,11 +606,10 @@ mod tests {
 
     #[test]
     fn repost_from_commit_extracts_subject() -> anyhow::Result<()> {
-        let event = RepostCreateEvent::from_commit(
+        let event = RepostCreateEvent::from_commit(&repost_commit(
             "did:plc:reposter",
-            1,
-            &commit_with_record(repost_record_json()),
-        )?;
+            repost_record_json(),
+        ))?;
 
         assert_eq!(event.did, "did:plc:reposter");
         assert_eq!(event.rkey, "3much6qlnokok");
@@ -575,26 +621,35 @@ mod tests {
     }
 
     #[test]
-    fn repost_from_commit_rejects_missing_subject() {
-        let result = RepostCreateEvent::from_commit(
+    fn repost_from_commit_rejects_missing_record() {
+        let result = RepostCreateEvent::from_commit(&commit_with_record(
             "did:plc:reposter",
-            1,
-            &commit_with_record(serde_json::json!({
+            "app.bsky.feed.repost",
+            None,
+        ));
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn repost_from_commit_rejects_missing_subject() {
+        let result = RepostCreateEvent::from_commit(&repost_commit(
+            "did:plc:reposter",
+            serde_json::json!({
                 "$type": "app.bsky.feed.repost",
                 "createdAt": "2026-08-30T13:01:41.190Z",
-            })),
-        );
+            }),
+        ));
 
         assert!(result.is_err());
     }
 
     #[test]
     fn repost_roundtrips_through_queue_json() -> anyhow::Result<()> {
-        let event = RepostCreateEvent::from_commit(
+        let event = RepostCreateEvent::from_commit(&repost_commit(
             "did:plc:reposter",
-            1,
-            &commit_with_record(repost_record_json()),
-        )?;
+            repost_record_json(),
+        ))?;
 
         let json = serde_json::to_value(QueuedEventType::Repost(event))?;
         let back: QueuedEventType = serde_json::from_value(json)?;
