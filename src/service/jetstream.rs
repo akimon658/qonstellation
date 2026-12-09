@@ -16,7 +16,7 @@ use crate::model::post_event::{PostCreateEvent, QueuedEventType, RepostCreateEve
 use crate::repository::queued_event;
 use crate::repository::system_state;
 use crate::repository::user;
-use crate::service::bluesky_client::BlueskyClient;
+use crate::service::bluesky_client::{BlueskyClient, SelfThreadError};
 
 /// Debounce interval for persisting the Jetstream cursor.
 /// Replays within this window are masked by the duplicate-post check.
@@ -24,11 +24,11 @@ const CURSOR_SAVE_DEBOUNCE: Duration = Duration::from_secs(30);
 const NO_DIDS_RETRY: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// Connections lasting at least this long are considered healthy, so the
-/// reconnect backoff counter resets.
+/// reconnect backoff and cursor-reset counters reset.
 const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 
 pub async fn start(
-    endpoints: &[&str],
+    endpoint: &str,
     initial_dids: &[String],
     initial_cursor: Option<i64>,
     pool: &DbPool,
@@ -100,106 +100,106 @@ pub async fn start(
             }
         };
 
-        for endpoint in endpoints {
-            if cancel_token.is_cancelled() {
-                if let Err(e) = cursor_saver.flush().await {
-                    error!("Failed to flush Jetstream cursor on shutdown: {}", e);
-                }
-                return Ok(());
-            }
+        info!("Connecting to Jetstream endpoint: {}", endpoint);
 
-            info!("Connecting to Jetstream endpoint: {}", endpoint);
+        let filters = Filters::commits_in(vec![
+            "app.bsky.feed.post".to_string(),
+            "app.bsky.feed.repost".to_string(),
+        ])
+        .dids(dids.clone());
 
-            let filters = Filters::commits_in(vec![
-                "app.bsky.feed.post".to_string(),
-                "app.bsky.feed.repost".to_string(),
-            ])
-            .dids(dids.clone());
+        let consumer_config = ConsumerConfig::new(endpoint)
+            .filters(filters)
+            .user_agent(format!("qonstellation/{}", env!("CARGO_PKG_VERSION")));
 
-            let consumer_config = ConsumerConfig::new(*endpoint)
-                .filters(filters)
-                .user_agent(format!("qonstellation/{}", env!("CARGO_PKG_VERSION")));
+        let handler = Arc::new(JetstreamEventHandler {
+            pool: pool.clone(),
+            bluesky_client,
+            notify: notify.clone(),
+        });
 
-            let handler = Arc::new(JetstreamEventHandler {
-                pool: pool.clone(),
-                bluesky_client: bluesky_client.clone(),
-                notify: notify.clone(),
-            });
+        let mut cursor_reset_attempts: u8 = 0;
 
+        let session_elapsed = loop {
             let connected_at = Instant::now();
-            let mut cursor_reset_attempts: u8 = 0;
+            let consumer = JetstreamConsumer::new(
+                consumer_config.clone(),
+                handler.clone(),
+                cursor_saver.clone(),
+            );
 
-            loop {
-                let consumer = JetstreamConsumer::new(
-                    consumer_config.clone(),
-                    handler.clone(),
-                    cursor_saver.clone(),
-                );
-
-                match consumer.run(cancel_token.clone()).await {
-                    Ok(()) if cancel_token.is_cancelled() => {
-                        info!("Jetstream consumer exited gracefully");
-                        if let Err(e) = cursor_saver.flush().await {
-                            error!("Failed to flush Jetstream cursor on shutdown: {}", e);
-                        }
-                        return Ok(());
+            match consumer.run(cancel_token.clone()).await {
+                Ok(()) if cancel_token.is_cancelled() => {
+                    info!("Jetstream consumer exited gracefully");
+                    if let Err(e) = cursor_saver.flush().await {
+                        error!("Failed to flush Jetstream cursor on shutdown: {}", e);
                     }
-                    Ok(()) => {
-                        warn!(
-                            "Jetstream endpoint {} closed the connection, reconnecting...",
-                            endpoint
+                    return Ok(());
+                }
+                Ok(()) => {
+                    warn!(
+                        "Jetstream consumer for {} exited unexpectedly, restarting...",
+                        endpoint
+                    );
+                    break connected_at.elapsed();
+                }
+                Err(ConsumerError::Refused {
+                    source: PreUpgradeError::CursorTooOld { floor_seq, message },
+                }) => {
+                    if connected_at.elapsed() >= STABLE_CONNECTION {
+                        cursor_reset_attempts = 0;
+                    }
+                    let next_cursor = if cursor_reset_attempts == 0 && floor_seq.is_some() {
+                        cursor_reset_attempts = 1;
+                        floor_seq
+                    } else if cursor_reset_attempts < 2 {
+                        cursor_reset_attempts = 2;
+                        None
+                    } else {
+                        error!(
+                            "Jetstream endpoint {} still refused cursor after resetting to live tip: {}",
+                            endpoint, message
                         );
-                        break;
-                    }
-                    Err(ConsumerError::Refused {
-                        source: PreUpgradeError::CursorTooOld { floor_seq, message },
-                    }) => {
-                        cursor_reset_attempts += 1;
-                        let next_cursor = if cursor_reset_attempts == 1 {
-                            floor_seq
-                        } else {
-                            None
-                        };
-                        match next_cursor {
-                            Some(floor) => {
-                                warn!(
-                                    "Jetstream endpoint {} refused stale cursor ({}); resetting cursor to floor_seq {}",
-                                    endpoint, message, floor
-                                );
-                            }
-                            None => {
-                                warn!(
-                                    "Jetstream endpoint {} refused stale cursor ({}); resetting cursor to live tip",
-                                    endpoint, message
-                                );
-                            }
+                        break connected_at.elapsed();
+                    };
+                    match next_cursor {
+                        Some(floor) => {
+                            warn!(
+                                "Jetstream endpoint {} refused stale cursor ({}); resetting cursor to floor_seq {}",
+                                endpoint, message, floor
+                            );
                         }
-                        cursor_saver.reset(next_cursor).await;
-                        if cursor_reset_attempts <= 2 {
-                            continue;
+                        None => {
+                            warn!(
+                                "Jetstream endpoint {} refused stale cursor ({}); resetting cursor to live tip",
+                                endpoint, message
+                            );
                         }
-                        break;
                     }
-                    Err(e) => {
-                        error!("Jetstream endpoint {} failed: {}", endpoint, e);
-                        break;
-                    }
+                    cursor_saver.reset(next_cursor).await;
+                }
+                Err(e) => {
+                    error!("Jetstream endpoint {} failed: {}", endpoint, e);
+                    break connected_at.elapsed();
                 }
             }
+        };
 
-            // Save the debounced cursor so a reconnect replays as little as
-            // possible.
-            if let Err(e) = cursor_saver.flush().await {
-                error!("Failed to flush Jetstream cursor before reconnect: {}", e);
-            }
-            if connected_at.elapsed() >= STABLE_CONNECTION {
-                backoff_attempt = 0;
-            }
+        // Save the debounced cursor so a reconnect replays as little as
+        // possible.
+        if let Err(e) = cursor_saver.flush().await {
+            error!("Failed to flush Jetstream cursor before reconnect: {}", e);
+        }
+        if session_elapsed >= STABLE_CONNECTION {
+            backoff_attempt = 0;
         }
 
         backoff_attempt += 1;
         let backoff = calculate_backoff(backoff_attempt);
-        error!("All Jetstream endpoints failed. Retrying in {:?}", backoff);
+        error!(
+            "Jetstream consumer for {} stopped. Retrying in {:?}",
+            endpoint, backoff
+        );
         tokio::select! {
             _ = cancel_token.cancelled() => {
                 if let Err(e) = cursor_saver.flush().await {
@@ -255,6 +255,9 @@ impl CursorSaver {
                 }
             },
             None => {
+                if let Err(e) = system_state::delete_jetstream_cursor(&self.pool).await {
+                    error!("Failed to delete stale Jetstream cursor: {}", e);
+                }
                 // Force the next received live cursor to overwrite any stale DB
                 // value immediately instead of waiting for the debounce window.
                 *self.last_write.lock().await = None;
@@ -262,9 +265,9 @@ impl CursorSaver {
         }
     }
 
-    /// Persists the debounced cursor and returns it, so reconnects can reuse
-    /// the freshest value instead of a stale local one.
-    async fn flush(&self) -> anyhow::Result<Option<i64>> {
+    /// Persists the debounced cursor to the database so a restart or reconnect
+    /// replays as little as possible.
+    async fn flush(&self) -> anyhow::Result<()> {
         let cursor = match *self.state.lock().await {
             CursorState::Known(Some(cursor)) => Some(cursor),
             CursorState::Initial(_) | CursorState::Known(None) => None,
@@ -274,7 +277,7 @@ impl CursorSaver {
             *self.last_write.lock().await = Some(Instant::now());
         }
 
-        Ok(cursor)
+        Ok(())
     }
 }
 
@@ -358,7 +361,14 @@ impl EventSink for JetstreamEventHandler {
                         );
                         return Ok(Ack);
                     }
-                    Err(e) => {
+                    Err(SelfThreadError::Permanent(e)) => {
+                        warn!(
+                            "Skipping post {} due to permanent error checking self thread: {}",
+                            at_proto_uri, e
+                        );
+                        return Ok(Ack);
+                    }
+                    Err(SelfThreadError::Transient(e)) => {
                         // Transient Bluesky failure: refuse the frame so the
                         // consumer leaves the cursor put and re-delivers it
                         // after reconnecting.

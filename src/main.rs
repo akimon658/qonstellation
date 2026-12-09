@@ -82,7 +82,7 @@ async fn main() -> anyhow::Result<()> {
     let jetstream_notify = worker.notify_handle();
     let jetstream_handle = tokio::spawn(async move {
         if let Err(e) = service::jetstream::start(
-            model::jetstream::JETSTREAM_ENDPOINTS,
+            model::jetstream::JETSTREAM_ENDPOINT,
             &dids,
             cursor,
             &jetstream_pool,
