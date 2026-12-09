@@ -1,3 +1,6 @@
+use std::fmt::Debug;
+use std::sync::Arc;
+
 use crate::app_config::config::Config;
 use crate::model::post_event::ReplyRef;
 use atrium_api::agent::Configure;
@@ -10,6 +13,8 @@ use atrium_api::types::Union;
 use atrium_api::xrpc::error::{Error as XrpcError, XrpcErrorKind};
 use bsky_sdk::BskyAgent;
 use http::StatusCode;
+use tokio::sync::{Mutex, RwLock};
+use tracing::warn;
 
 const MAX_PARENT_HEIGHT: u16 = 1000;
 
@@ -22,29 +27,71 @@ pub enum SelfThreadError {
     Transient(anyhow::Error),
 }
 
+struct BlueskyCredentials {
+    hosting_provider: String,
+    identifier: String,
+    app_password: String,
+}
+
 #[derive(Clone)]
 pub struct BlueskyClient {
-    agent: BskyAgent,
+    credentials: Arc<BlueskyCredentials>,
+    state: Arc<RwLock<(u64, BskyAgent)>>,
+    relogin_lock: Arc<Mutex<()>>,
 }
 
 impl BlueskyClient {
     pub async fn new(config: &Config) -> anyhow::Result<Self> {
+        let credentials = Arc::new(BlueskyCredentials {
+            hosting_provider: config.bluesky_hosting_provider.clone(),
+            identifier: config.bluesky_account_identifier.clone(),
+            app_password: config.bluesky_app_password.clone(),
+        });
+        let agent = Self::build_agent(&credentials).await?;
+
+        Ok(Self {
+            credentials,
+            state: Arc::new(RwLock::new((0, agent))),
+            relogin_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    async fn build_agent(credentials: &BlueskyCredentials) -> anyhow::Result<BskyAgent> {
         let agent = BskyAgent::builder()
             .build()
             .await
             .map_err(|e| anyhow::anyhow!("Failed to build agent: {}", e))?;
 
-        agent.configure_endpoint(config.bluesky_hosting_provider.clone());
+        agent.configure_endpoint(credentials.hosting_provider.clone());
 
         agent
-            .login(
-                &config.bluesky_account_identifier,
-                &config.bluesky_app_password,
-            )
+            .login(&credentials.identifier, &credentials.app_password)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to login: {}", e))?;
 
-        Ok(Self { agent })
+        Ok(agent)
+    }
+
+    async fn current_agent(&self) -> (u64, BskyAgent) {
+        let guard = self.state.read().await;
+        (guard.0, guard.1.clone())
+    }
+
+    async fn relogin(&self, failed_generation: u64) -> anyhow::Result<BskyAgent> {
+        let _guard = self.relogin_lock.lock().await;
+        {
+            let state = self.state.read().await;
+            if state.0 != failed_generation {
+                return Ok(state.1.clone());
+            }
+        }
+
+        warn!("Bluesky session authentication failed; re-logging in");
+        let agent = Self::build_agent(&self.credentials).await?;
+        let mut state = self.state.write().await;
+        state.0 = state.0.wrapping_add(1);
+        state.1 = agent.clone();
+        Ok(agent)
     }
 
     pub async fn get_blob(&self, did: &str, cid: &str) -> anyhow::Result<Vec<u8>> {
@@ -52,18 +99,30 @@ impl BlueskyClient {
         let did = did.parse().map_err(|_| anyhow::anyhow!("Invalid DID"))?;
 
         let params = GetBlobParams { cid, did };
+        let (generation, agent) = self.current_agent().await;
 
-        let response = self
-            .agent
+        match agent
             .api
             .com
             .atproto
             .sync
-            .get_blob(params.into())
+            .get_blob(params.clone().into())
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to get blob: {}", e))?;
-
-        Ok(response)
+        {
+            Ok(response) => Ok(response),
+            Err(err) if is_auth_error(&err) => {
+                let agent = self.relogin(generation).await?;
+                agent
+                    .api
+                    .com
+                    .atproto
+                    .sync
+                    .get_blob(params.into())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to get blob: {}", e))
+            }
+            Err(err) => Err(anyhow::anyhow!("Failed to get blob: {}", err)),
+        }
     }
 
     /// Returns true if the post is a root post or all ancestors up to the root
@@ -88,15 +147,32 @@ impl BlueskyClient {
             })?),
         };
 
-        let output = self
-            .agent
+        let (generation, agent) = self.current_agent().await;
+        let output = match agent
             .api
             .app
             .bsky
             .feed
-            .get_post_thread(params.into())
+            .get_post_thread(params.clone().into())
             .await
-            .map_err(classify_get_post_thread_error)?;
+        {
+            Ok(output) => output,
+            Err(err) if is_auth_error(&err) => {
+                let agent = self
+                    .relogin(generation)
+                    .await
+                    .map_err(SelfThreadError::Transient)?;
+                agent
+                    .api
+                    .app
+                    .bsky
+                    .feed
+                    .get_post_thread(params.into())
+                    .await
+                    .map_err(classify_get_post_thread_error)?
+            }
+            Err(err) => return Err(classify_get_post_thread_error(err)),
+        };
 
         let mut current: Option<ThreadViewPost> = match &output.thread {
             Union::Refs(OutputThreadRefs::AppBskyFeedDefsThreadViewPost(thread_view)) => {
@@ -126,23 +202,40 @@ impl BlueskyClient {
     }
 }
 
+fn is_auth_error<E: Debug>(err: &XrpcError<E>) -> bool {
+    match err {
+        XrpcError::XrpcResponse(resp) => {
+            if resp.status == StatusCode::UNAUTHORIZED {
+                return true;
+            }
+            // Bluesky PDS returns ExpiredToken/InvalidToken with HTTP 400 and
+            // endpoints like getPostThread/getBlob do not declare them in their
+            // Lexicon error enums, so atrium-xrpc surfaces them as untyped
+            // Undefined error names.
+            matches!(
+                &resp.error,
+                Some(XrpcErrorKind::Undefined(body))
+                    if matches!(body.error.as_deref(), Some("ExpiredToken" | "InvalidToken"))
+            )
+        }
+        XrpcError::Authentication(_) => true,
+        _ => false,
+    }
+}
+
 fn is_permanent_get_post_thread_error(err: &XrpcError<GetPostThreadError>) -> bool {
+    if is_auth_error(err) {
+        return false;
+    }
     match err {
         XrpcError::XrpcResponse(resp) => {
             if let Some(XrpcErrorKind::Custom(GetPostThreadError::NotFound(_))) = &resp.error {
                 return true;
             }
-            if let Some(XrpcErrorKind::Undefined(body)) = &resp.error
-                && body.error.as_deref() == Some("ExpiredToken")
-            {
-                return false;
-            }
             resp.status.is_client_error()
                 && !matches!(
                     resp.status,
-                    StatusCode::UNAUTHORIZED
-                        | StatusCode::REQUEST_TIMEOUT
-                        | StatusCode::TOO_MANY_REQUESTS
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
                 )
         }
         XrpcError::HttpRequest(_) | XrpcError::SerdeHtmlForm(_) => true,
@@ -186,6 +279,7 @@ mod tests {
             )))),
         );
         assert!(is_permanent_get_post_thread_error(&err));
+        assert!(!is_auth_error(&err));
     }
 
     #[test]
@@ -198,6 +292,7 @@ mod tests {
             })),
         );
         assert!(is_permanent_get_post_thread_error(&invalid_req));
+        assert!(!is_auth_error(&invalid_req));
         assert!(is_permanent_get_post_thread_error(&xrpc_response(
             StatusCode::FORBIDDEN,
             None,
@@ -213,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_token_auth_rate_limit_and_5xx_are_transient() {
+    fn expired_or_invalid_token_auth_rate_limit_and_5xx_are_transient() {
         let expired_token = xrpc_response(
             StatusCode::BAD_REQUEST,
             Some(XrpcErrorKind::Undefined(ErrorResponseBody {
@@ -221,11 +316,23 @@ mod tests {
                 message: Some("Token has expired".to_string()),
             })),
         );
+        assert!(is_auth_error(&expired_token));
         assert!(!is_permanent_get_post_thread_error(&expired_token));
-        assert!(!is_permanent_get_post_thread_error(&xrpc_response(
-            StatusCode::UNAUTHORIZED,
-            None,
-        )));
+
+        let invalid_token = xrpc_response(
+            StatusCode::BAD_REQUEST,
+            Some(XrpcErrorKind::Undefined(ErrorResponseBody {
+                error: Some("InvalidToken".to_string()),
+                message: Some("Token could not be verified".to_string()),
+            })),
+        );
+        assert!(is_auth_error(&invalid_token));
+        assert!(!is_permanent_get_post_thread_error(&invalid_token));
+
+        let unauthorized = xrpc_response(StatusCode::UNAUTHORIZED, None);
+        assert!(is_auth_error(&unauthorized));
+        assert!(!is_permanent_get_post_thread_error(&unauthorized));
+
         assert!(!is_permanent_get_post_thread_error(&xrpc_response(
             StatusCode::REQUEST_TIMEOUT,
             None,
@@ -248,13 +355,16 @@ mod tests {
     fn transport_and_auth_header_errors_are_transient() {
         let http_err: XrpcError<GetPostThreadError> =
             XrpcError::HttpClient(Box::new(io::Error::new(io::ErrorKind::TimedOut, "timeout")));
+        assert!(!is_auth_error(&http_err));
         assert!(!is_permanent_get_post_thread_error(&http_err));
 
         let auth_err: XrpcError<GetPostThreadError> =
             XrpcError::Authentication(HeaderValue::from_static("Bearer"));
+        assert!(is_auth_error(&auth_err));
         assert!(!is_permanent_get_post_thread_error(&auth_err));
 
         let unexpected: XrpcError<GetPostThreadError> = XrpcError::UnexpectedResponseType;
+        assert!(!is_auth_error(&unexpected));
         assert!(!is_permanent_get_post_thread_error(&unexpected));
     }
 }

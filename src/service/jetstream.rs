@@ -118,7 +118,7 @@ pub async fn start(
             notify: notify.clone(),
         });
 
-        let mut cursor_reset_attempts: u8 = 0;
+        let mut cursor_reset = false;
 
         let session_elapsed = loop {
             let connected_at = Instant::now();
@@ -144,39 +144,24 @@ pub async fn start(
                     break connected_at.elapsed();
                 }
                 Err(ConsumerError::Refused {
-                    source: PreUpgradeError::CursorTooOld { floor_seq, message },
+                    source: PreUpgradeError::CursorTooOld { message, .. },
                 }) => {
                     if connected_at.elapsed() >= STABLE_CONNECTION {
-                        cursor_reset_attempts = 0;
+                        cursor_reset = false;
                     }
-                    let next_cursor = if cursor_reset_attempts == 0 && floor_seq.is_some() {
-                        cursor_reset_attempts = 1;
-                        floor_seq
-                    } else if cursor_reset_attempts < 2 {
-                        cursor_reset_attempts = 2;
-                        None
-                    } else {
+                    if cursor_reset {
                         error!(
                             "Jetstream endpoint {} still refused cursor after resetting to live tip: {}",
                             endpoint, message
                         );
                         break connected_at.elapsed();
-                    };
-                    match next_cursor {
-                        Some(floor) => {
-                            warn!(
-                                "Jetstream endpoint {} refused stale cursor ({}); resetting cursor to floor_seq {}",
-                                endpoint, message, floor
-                            );
-                        }
-                        None => {
-                            warn!(
-                                "Jetstream endpoint {} refused stale cursor ({}); resetting cursor to live tip",
-                                endpoint, message
-                            );
-                        }
                     }
-                    cursor_saver.reset(next_cursor).await;
+                    cursor_reset = true;
+                    warn!(
+                        "Jetstream endpoint {} refused stale cursor ({}); resetting cursor to live tip",
+                        endpoint, message
+                    );
+                    cursor_saver.reset_to_live().await;
                 }
                 Err(e) => {
                     error!("Jetstream endpoint {} failed: {}", endpoint, e);
@@ -243,26 +228,14 @@ impl CursorSaver {
         }
     }
 
-    async fn reset(&self, cursor: Option<i64>) {
-        *self.state.lock().await = CursorState::Known(cursor);
-        match cursor {
-            Some(seq) => match system_state::save_jetstream_cursor(&self.pool, seq).await {
-                Ok(()) => {
-                    *self.last_write.lock().await = Some(Instant::now());
-                }
-                Err(e) => {
-                    error!("Failed to persist reset Jetstream cursor {}: {}", seq, e);
-                }
-            },
-            None => {
-                if let Err(e) = system_state::delete_jetstream_cursor(&self.pool).await {
-                    error!("Failed to delete stale Jetstream cursor: {}", e);
-                }
-                // Force the next received live cursor to overwrite any stale DB
-                // value immediately instead of waiting for the debounce window.
-                *self.last_write.lock().await = None;
-            }
+    async fn reset_to_live(&self) {
+        *self.state.lock().await = CursorState::Known(None);
+        if let Err(e) = system_state::delete_jetstream_cursor(&self.pool).await {
+            error!("Failed to delete stale Jetstream cursor: {}", e);
         }
+        // Force the next received live cursor to overwrite any stale DB
+        // value immediately instead of waiting for the debounce window.
+        *self.last_write.lock().await = None;
     }
 
     /// Persists the debounced cursor to the database so a restart or reconnect
