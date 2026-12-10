@@ -9,12 +9,17 @@ use atrium_api::app::bsky::feed::defs::{ThreadViewPost, ThreadViewPostParentRefs
 use atrium_api::app::bsky::feed::get_post_thread::{
     Error as GetPostThreadError, OutputThreadRefs, ParametersData as GetPostThreadParams,
 };
-use atrium_api::com::atproto::sync::get_blob::ParametersData as GetBlobParams;
+use atrium_api::com::atproto::server::create_session::Error as CreateSessionError;
+use atrium_api::com::atproto::sync::get_blob::{
+    Error as GetBlobError, ParametersData as GetBlobParams,
+};
 use atrium_api::types::Union;
 use atrium_api::xrpc::error::{Error as XrpcError, XrpcErrorKind};
 use atrium_api::xrpc::{HttpClient, XrpcClient};
 use http::{Request, Response, StatusCode};
 use reqwest::Client as ReqwestClient;
+use reqwest::Error as ReqwestError;
+use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
 use tracing::warn;
 
@@ -28,7 +33,7 @@ struct ReqwestXrpcClient {
 }
 
 impl ReqwestXrpcClient {
-    fn new(base_uri: String) -> anyhow::Result<Self> {
+    fn new(base_uri: String) -> Result<Self, ReqwestError> {
         let client = ReqwestClient::builder().build()?;
         Ok(Self { base_uri, client })
     }
@@ -56,13 +61,41 @@ impl XrpcClient for ReqwestXrpcClient {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
+pub enum BlueskyClientError {
+    #[error("Failed to build HTTP client: {0}")]
+    BuildHttpClient(#[from] ReqwestError),
+    #[error("Failed to login: {0}")]
+    Login(#[source] Box<XrpcError<CreateSessionError>>),
+    #[error("Invalid CID: {0}")]
+    InvalidCid(String),
+    #[error("Invalid DID: {0}")]
+    InvalidDid(String),
+    #[error("Failed to get blob: {0}")]
+    GetBlob(#[source] Box<XrpcError<GetBlobError>>),
+}
+
+#[derive(Debug, Error)]
+pub enum SelfThreadFailure {
+    #[error("Invalid depth: {0}")]
+    InvalidDepth(String),
+    #[error("Invalid parent_height: {0}")]
+    InvalidParentHeight(String),
+    #[error(transparent)]
+    Relogin(#[from] BlueskyClientError),
+    #[error("Failed to get post thread: {0}")]
+    GetPostThread(#[source] Box<XrpcError<GetPostThreadError>>),
+}
+
+#[derive(Debug, Error)]
 pub enum SelfThreadError {
     /// Permanent failure for this post (e.g. parent deleted or malformed URI);
     /// retrying would never succeed.
-    Permanent(anyhow::Error),
+    #[error(transparent)]
+    Permanent(SelfThreadFailure),
     /// Transient failure (network, 5xx, rate limit, auth) worth retrying.
-    Transient(anyhow::Error),
+    #[error(transparent)]
+    Transient(SelfThreadFailure),
 }
 
 struct BlueskyCredentials {
@@ -79,7 +112,7 @@ pub struct BlueskyClient {
 }
 
 impl BlueskyClient {
-    pub async fn new(config: &Config) -> anyhow::Result<Self> {
+    pub async fn new(config: &Config) -> Result<Self, BlueskyClientError> {
         let credentials = Arc::new(BlueskyCredentials {
             hosting_provider: config.bluesky_hosting_provider.clone(),
             identifier: config.bluesky_account_identifier.clone(),
@@ -94,15 +127,16 @@ impl BlueskyClient {
         })
     }
 
-    async fn build_agent(credentials: &BlueskyCredentials) -> anyhow::Result<Arc<BlueskyAgent>> {
-        let xrpc_client = ReqwestXrpcClient::new(credentials.hosting_provider.clone())
-            .map_err(|e| anyhow::anyhow!("Failed to build HTTP client: {}", e))?;
+    async fn build_agent(
+        credentials: &BlueskyCredentials,
+    ) -> Result<Arc<BlueskyAgent>, BlueskyClientError> {
+        let xrpc_client = ReqwestXrpcClient::new(credentials.hosting_provider.clone())?;
         let agent = AtpAgent::new(xrpc_client, MemorySessionStore::default());
 
         agent
             .login(&credentials.identifier, &credentials.app_password)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to login: {}", e))?;
+            .map_err(|e| BlueskyClientError::Login(Box::new(e)))?;
 
         Ok(Arc::new(agent))
     }
@@ -112,7 +146,10 @@ impl BlueskyClient {
         (guard.0, Arc::clone(&guard.1))
     }
 
-    async fn relogin(&self, failed_generation: u64) -> anyhow::Result<Arc<BlueskyAgent>> {
+    async fn relogin(
+        &self,
+        failed_generation: u64,
+    ) -> Result<Arc<BlueskyAgent>, BlueskyClientError> {
         let _guard = self.relogin_lock.lock().await;
         {
             let state = self.state.read().await;
@@ -129,9 +166,13 @@ impl BlueskyClient {
         Ok(agent)
     }
 
-    pub async fn get_blob(&self, did: &str, cid: &str) -> anyhow::Result<Vec<u8>> {
-        let cid = cid.parse().map_err(|_| anyhow::anyhow!("Invalid CID"))?;
-        let did = did.parse().map_err(|_| anyhow::anyhow!("Invalid DID"))?;
+    pub async fn get_blob(&self, did: &str, cid: &str) -> Result<Vec<u8>, BlueskyClientError> {
+        let cid = cid
+            .parse()
+            .map_err(|_| BlueskyClientError::InvalidCid(cid.to_string()))?;
+        let did = did
+            .parse()
+            .map_err(|_| BlueskyClientError::InvalidDid(did.to_string()))?;
 
         let params = GetBlobParams { cid, did };
         let (generation, agent) = self.current_agent().await;
@@ -154,9 +195,9 @@ impl BlueskyClient {
                     .sync
                     .get_blob(params.into())
                     .await
-                    .map_err(|e| anyhow::anyhow!("Failed to get blob: {}", e))
+                    .map_err(|e| BlueskyClientError::GetBlob(Box::new(e)))
             }
-            Err(err) => Err(anyhow::anyhow!("Failed to get blob: {}", err)),
+            Err(err) => Err(BlueskyClientError::GetBlob(Box::new(err))),
         }
     }
 
@@ -174,11 +215,12 @@ impl BlueskyClient {
 
         let params = GetPostThreadParams {
             uri: parent_uri.clone(),
-            depth: Some(0u16.try_into().map_err(|e| {
-                SelfThreadError::Permanent(anyhow::anyhow!("Invalid depth: {}", e))
-            })?),
+            depth: Some(
+                0u16.try_into()
+                    .map_err(|e| SelfThreadError::Permanent(SelfThreadFailure::InvalidDepth(e)))?,
+            ),
             parent_height: Some(MAX_PARENT_HEIGHT.try_into().map_err(|e| {
-                SelfThreadError::Permanent(anyhow::anyhow!("Invalid parent_height: {}", e))
+                SelfThreadError::Permanent(SelfThreadFailure::InvalidParentHeight(e))
             })?),
         };
 
@@ -196,7 +238,7 @@ impl BlueskyClient {
                 let agent = self
                     .relogin(generation)
                     .await
-                    .map_err(SelfThreadError::Transient)?;
+                    .map_err(|e| SelfThreadError::Transient(SelfThreadFailure::Relogin(e)))?;
                 agent
                     .api
                     .app
@@ -283,11 +325,11 @@ fn is_permanent_get_post_thread_error(err: &XrpcError<GetPostThreadError>) -> bo
 
 fn classify_get_post_thread_error(err: XrpcError<GetPostThreadError>) -> SelfThreadError {
     let permanent = is_permanent_get_post_thread_error(&err);
-    let wrapped = anyhow::anyhow!("Failed to get post thread: {}", err);
+    let failure = SelfThreadFailure::GetPostThread(Box::new(err));
     if permanent {
-        SelfThreadError::Permanent(wrapped)
+        SelfThreadError::Permanent(failure)
     } else {
-        SelfThreadError::Transient(wrapped)
+        SelfThreadError::Transient(failure)
     }
 }
 

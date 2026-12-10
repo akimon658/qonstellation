@@ -6,12 +6,15 @@ mod repository;
 mod service;
 mod web;
 
-use anyhow::anyhow;
 use atproto_jetstream::CancellationToken;
 use reqwest::Client;
 use rustls::crypto::aws_lc_rs;
+use sqlx::Error as SqlxError;
+use sqlx::migrate::MigrateError;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use thiserror::Error;
 use tokio::{
     net::TcpListener,
     signal::ctrl_c,
@@ -20,21 +23,35 @@ use tokio::{
 };
 use tracing::{error, info};
 
-use app_config::config::Config;
+use app_config::config::{Config, ConfigError};
 use app_state::AppState;
 use tracing_subscriber::EnvFilter;
 
 use crate::repository::user;
 
+#[derive(Debug, Error)]
+enum StartupError {
+    #[error("Failed to install default rustls CryptoProvider")]
+    CryptoProvider,
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Database(#[from] SqlxError),
+    #[error(transparent)]
+    Migration(#[from] MigrateError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> Result<(), StartupError> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
     aws_lc_rs::default_provider()
         .install_default()
-        .map_err(|_| anyhow!("Failed to install default rustls CryptoProvider"))?;
+        .map_err(|_| StartupError::CryptoProvider)?;
 
     info!("Starting Qonstellation...");
 
@@ -81,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
     let jetstream_config = config.clone();
     let jetstream_notify = worker.notify_handle();
     let jetstream_handle = tokio::spawn(async move {
-        if let Err(e) = service::jetstream::start(
+        service::jetstream::start(
             model::jetstream::JETSTREAM_ENDPOINT,
             &dids,
             cursor,
@@ -90,10 +107,7 @@ async fn main() -> anyhow::Result<()> {
             jetstream_cancel_clone,
             jetstream_notify,
         )
-        .await
-        {
-            error!("Jetstream error: {}", e);
-        }
+        .await;
     });
 
     tokio::spawn(async move {

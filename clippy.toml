@@ -1,0 +1,4 @@
+disallowed-methods = [
+  { path = "core::any::Any::downcast_ref", reason = "Use typed errors instead of downcasting" },
+  { path = "core::error::Error::downcast_ref", reason = "Use typed errors instead of downcasting" },
+]

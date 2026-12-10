@@ -5,6 +5,8 @@ use atproto_jetstream::{
     Ack, CancellationToken, ConsumerConfig, ConsumerError, CursorStore, EventSink, Filters, Frame,
     JetstreamConsumer, Operation, PreUpgradeError,
 };
+use sqlx::Error as SqlxError;
+use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
@@ -27,6 +29,14 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// reconnect backoff and cursor-reset counters reset.
 const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 
+#[derive(Debug, Error)]
+enum EnqueueError {
+    #[error("Failed to serialize event: {0}")]
+    Serialize(#[from] serde_json::Error),
+    #[error(transparent)]
+    Database(#[from] SqlxError),
+}
+
 pub async fn start(
     endpoint: &str,
     initial_dids: &[String],
@@ -35,7 +45,7 @@ pub async fn start(
     config: &Config,
     cancel_token: CancellationToken,
     notify: Arc<Notify>,
-) -> anyhow::Result<()> {
+) {
     let mut backoff_attempt: u32 = 0;
     // Fall back to the startup snapshot until the first DB refresh succeeds.
     let mut dids = initial_dids.to_vec();
@@ -48,7 +58,7 @@ pub async fn start(
             if let Err(e) = cursor_saver.flush().await {
                 error!("Failed to flush Jetstream cursor on shutdown: {}", e);
             }
-            return Ok(());
+            return;
         }
 
         match user::get_all_dids(pool).await {
@@ -71,7 +81,7 @@ pub async fn start(
                     if let Err(e) = cursor_saver.flush().await {
                         error!("Failed to flush Jetstream cursor on shutdown: {}", e);
                     }
-                    return Ok(());
+                    return;
                 }
                 _ = sleep(NO_DIDS_RETRY) => {}
             }
@@ -92,7 +102,7 @@ pub async fn start(
                         if let Err(e) = cursor_saver.flush().await {
                             error!("Failed to flush Jetstream cursor on shutdown: {}", e);
                         }
-                        return Ok(());
+                        return;
                     }
                     _ = sleep(backoff) => {}
                 }
@@ -134,7 +144,7 @@ pub async fn start(
                     if let Err(e) = cursor_saver.flush().await {
                         error!("Failed to flush Jetstream cursor on shutdown: {}", e);
                     }
-                    return Ok(());
+                    return;
                 }
                 Ok(()) => {
                     warn!(
@@ -190,7 +200,7 @@ pub async fn start(
                 if let Err(e) = cursor_saver.flush().await {
                     error!("Failed to flush Jetstream cursor on shutdown: {}", e);
                 }
-                return Ok(());
+                return;
             }
             _ = sleep(backoff) => {}
         }
@@ -240,7 +250,7 @@ impl CursorSaver {
 
     /// Persists the debounced cursor to the database so a restart or reconnect
     /// replays as little as possible.
-    async fn flush(&self) -> anyhow::Result<()> {
+    async fn flush(&self) -> Result<(), SqlxError> {
         let cursor = match *self.state.lock().await {
             CursorState::Known(Some(cursor)) => Some(cursor),
             CursorState::Initial(_) | CursorState::Known(None) => None,
@@ -375,16 +385,16 @@ impl EventSink for JetstreamEventHandler {
 }
 
 impl JetstreamEventHandler {
-    async fn enqueue_event(&self, event: &QueuedEventType) -> anyhow::Result<()> {
+    async fn enqueue_event(&self, event: &QueuedEventType) -> Result<(), EnqueueError> {
         let json = serde_json::to_value(event).map_err(|e| {
             error!("Error handling Jetstream event: {}", e);
-            anyhow::anyhow!("Failed to serialize event: {}", e)
+            EnqueueError::Serialize(e)
         })?;
         queued_event::add_queued_event(&self.pool, &json)
             .await
             .map_err(|e| {
                 error!("Error handling Jetstream event: {}", e);
-                e
+                EnqueueError::Database(e)
             })?;
         self.notify.notify_one();
         Ok(())
