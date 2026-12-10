@@ -1,9 +1,10 @@
+use std::error::Error as StdError;
 use std::fmt::Debug;
 use std::sync::Arc;
 
 use crate::app_config::config::Config;
 use crate::model::post_event::ReplyRef;
-use atrium_api::agent::Configure;
+use atrium_api::agent::atp_agent::{AtpAgent, store::MemorySessionStore};
 use atrium_api::app::bsky::feed::defs::{ThreadViewPost, ThreadViewPostParentRefs};
 use atrium_api::app::bsky::feed::get_post_thread::{
     Error as GetPostThreadError, OutputThreadRefs, ParametersData as GetPostThreadParams,
@@ -11,12 +12,49 @@ use atrium_api::app::bsky::feed::get_post_thread::{
 use atrium_api::com::atproto::sync::get_blob::ParametersData as GetBlobParams;
 use atrium_api::types::Union;
 use atrium_api::xrpc::error::{Error as XrpcError, XrpcErrorKind};
-use bsky_sdk::BskyAgent;
-use http::StatusCode;
+use atrium_api::xrpc::{HttpClient, XrpcClient};
+use http::{Request, Response, StatusCode};
+use reqwest::Client as ReqwestClient;
 use tokio::sync::{Mutex, RwLock};
 use tracing::warn;
 
 const MAX_PARENT_HEIGHT: u16 = 1000;
+
+type BlueskyAgent = AtpAgent<MemorySessionStore, ReqwestXrpcClient>;
+
+struct ReqwestXrpcClient {
+    base_uri: String,
+    client: ReqwestClient,
+}
+
+impl ReqwestXrpcClient {
+    fn new(base_uri: String) -> anyhow::Result<Self> {
+        let client = ReqwestClient::builder().build()?;
+        Ok(Self { base_uri, client })
+    }
+}
+
+impl HttpClient for ReqwestXrpcClient {
+    async fn send_http(
+        &self,
+        request: Request<Vec<u8>>,
+    ) -> Result<Response<Vec<u8>>, Box<dyn StdError + Send + Sync + 'static>> {
+        let response = self.client.execute(request.try_into()?).await?;
+        let mut builder = Response::builder().status(response.status());
+        for (name, value) in response.headers() {
+            builder = builder.header(name, value);
+        }
+        builder
+            .body(response.bytes().await?.to_vec())
+            .map_err(Into::into)
+    }
+}
+
+impl XrpcClient for ReqwestXrpcClient {
+    fn base_uri(&self) -> String {
+        self.base_uri.clone()
+    }
+}
 
 #[derive(Debug)]
 pub enum SelfThreadError {
@@ -36,7 +74,7 @@ struct BlueskyCredentials {
 #[derive(Clone)]
 pub struct BlueskyClient {
     credentials: Arc<BlueskyCredentials>,
-    state: Arc<RwLock<(u64, BskyAgent)>>,
+    state: Arc<RwLock<(u64, Arc<BlueskyAgent>)>>,
     relogin_lock: Arc<Mutex<()>>,
 }
 
@@ -56,33 +94,30 @@ impl BlueskyClient {
         })
     }
 
-    async fn build_agent(credentials: &BlueskyCredentials) -> anyhow::Result<BskyAgent> {
-        let agent = BskyAgent::builder()
-            .build()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to build agent: {}", e))?;
-
-        agent.configure_endpoint(credentials.hosting_provider.clone());
+    async fn build_agent(credentials: &BlueskyCredentials) -> anyhow::Result<Arc<BlueskyAgent>> {
+        let xrpc_client = ReqwestXrpcClient::new(credentials.hosting_provider.clone())
+            .map_err(|e| anyhow::anyhow!("Failed to build HTTP client: {}", e))?;
+        let agent = AtpAgent::new(xrpc_client, MemorySessionStore::default());
 
         agent
             .login(&credentials.identifier, &credentials.app_password)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to login: {}", e))?;
 
-        Ok(agent)
+        Ok(Arc::new(agent))
     }
 
-    async fn current_agent(&self) -> (u64, BskyAgent) {
+    async fn current_agent(&self) -> (u64, Arc<BlueskyAgent>) {
         let guard = self.state.read().await;
-        (guard.0, guard.1.clone())
+        (guard.0, Arc::clone(&guard.1))
     }
 
-    async fn relogin(&self, failed_generation: u64) -> anyhow::Result<BskyAgent> {
+    async fn relogin(&self, failed_generation: u64) -> anyhow::Result<Arc<BlueskyAgent>> {
         let _guard = self.relogin_lock.lock().await;
         {
             let state = self.state.read().await;
             if state.0 != failed_generation {
-                return Ok(state.1.clone());
+                return Ok(Arc::clone(&state.1));
             }
         }
 
@@ -90,7 +125,7 @@ impl BlueskyClient {
         let agent = Self::build_agent(&self.credentials).await?;
         let mut state = self.state.write().await;
         state.0 = state.0.wrapping_add(1);
-        state.1 = agent.clone();
+        state.1 = Arc::clone(&agent);
         Ok(agent)
     }
 
