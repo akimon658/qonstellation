@@ -1,5 +1,6 @@
 use atproto_jetstream::CommitEvent;
 use atproto_record::aturi::ATURI;
+use atproto_record::errors::AturiError;
 use atrium_api::app::bsky::embed::images::Image as AtriumImage;
 use atrium_api::app::bsky::embed::record::Main as AtriumRecordMain;
 use atrium_api::app::bsky::embed::record_with_media::MainMediaRefs;
@@ -11,9 +12,46 @@ use atrium_api::app::bsky::richtext::facet::{Main as AtriumFacetMain, MainFeatur
 use atrium_api::com::atproto::repo::strong_ref::Main as AtriumStrongRefMain;
 use atrium_api::types::{BlobRef as AtriumBlobRef, TypedBlobRef, Union};
 use std::str::FromStr;
+use thiserror::Error;
 
 /// Collection of Skyblur sidecar records.
 pub const SKYBLUR_COLLECTION: &str = "uk.skyblur.post";
+
+#[derive(Debug, Error)]
+pub enum SkyblurUriError {
+    #[error("Invalid Skyblur record URI {uri}: {source}")]
+    InvalidUri {
+        uri: String,
+        #[source]
+        source: AturiError,
+    },
+    #[error("Not a Skyblur record URI: {0}")]
+    WrongCollection(String),
+}
+
+#[derive(Debug, Error)]
+pub enum PostEventError {
+    #[error("Invalid post record: missing record body")]
+    MissingRecordBody,
+    #[error("Invalid post record: {0}")]
+    Deserialize(#[from] serde_json::Error),
+    #[error("Invalid post record: {0}")]
+    InvalidSkyblur(#[from] SkyblurUriError),
+    #[error(
+        "Invalid post record: uk.skyblur.post.uri and uk.skyblur.post.visibility must be set together"
+    )]
+    IncompleteSkyblurFields,
+}
+
+#[derive(Debug, Error)]
+pub enum RepostEventError {
+    #[error("Invalid repost record: missing record body")]
+    MissingRecordBody,
+    #[error("Invalid repost record: {0}")]
+    Deserialize(#[from] serde_json::Error),
+    #[error("Invalid repost record: empty subject URI")]
+    EmptySubjectUri,
+}
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 #[serde(tag = "type")]
@@ -92,12 +130,14 @@ pub struct SkyblurMeta {
 
 impl SkyblurMeta {
     /// Parses a `uk.skyblur.post` AT-URI, rejecting other collections.
-    pub(crate) fn parse(uri: &str, visibility: SkyblurVisibility) -> anyhow::Result<Self> {
-        let parsed = ATURI::from_str(uri)
-            .map_err(|e| anyhow::anyhow!("Invalid Skyblur record URI {uri}: {e}"))?;
+    pub(crate) fn parse(uri: &str, visibility: SkyblurVisibility) -> Result<Self, SkyblurUriError> {
+        let parsed = ATURI::from_str(uri).map_err(|source| SkyblurUriError::InvalidUri {
+            uri: uri.to_string(),
+            source,
+        })?;
 
         if parsed.collection != SKYBLUR_COLLECTION {
-            return Err(anyhow::anyhow!("Not a Skyblur record URI: {uri}"));
+            return Err(SkyblurUriError::WrongCollection(uri.to_string()));
         }
 
         Ok(Self {
@@ -349,28 +389,18 @@ struct SkyblurWire {
 }
 
 impl PostCreateEvent {
-    pub fn from_commit(commit: &CommitEvent) -> anyhow::Result<Self> {
+    pub fn from_commit(commit: &CommitEvent) -> Result<Self, PostEventError> {
         let raw_record = commit
             .record
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Invalid post record: missing record body"))?;
-        let atrium_record: AtriumPostRecord = serde_json::from_value(raw_record.clone())
-            .map_err(|e| anyhow::anyhow!("Invalid post record: {}", e))?;
+            .ok_or(PostEventError::MissingRecordBody)?;
+        let atrium_record: AtriumPostRecord = serde_json::from_value(raw_record.clone())?;
         let mut record = PostRecord::from(&atrium_record);
-        let wire: SkyblurWire = serde_json::from_value(raw_record.clone())
-            .map_err(|e| anyhow::anyhow!("Invalid post record: {}", e))?;
+        let wire: SkyblurWire = serde_json::from_value(raw_record.clone())?;
         record.skyblur = match (wire.uri, wire.visibility) {
-            (Some(uri), Some(visibility)) => Some(
-                SkyblurMeta::parse(&uri, visibility)
-                    .map_err(|e| anyhow::anyhow!("Invalid post record: {}", e))?,
-            ),
+            (Some(uri), Some(visibility)) => Some(SkyblurMeta::parse(&uri, visibility)?),
             (None, None) => None,
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "Invalid post record: uk.skyblur.post.uri and \
-                     uk.skyblur.post.visibility must be set together"
-                ));
-            }
+            _ => return Err(PostEventError::IncompleteSkyblurFields),
         };
 
         Ok(Self {
@@ -389,16 +419,15 @@ struct RepostWire {
 }
 
 impl RepostCreateEvent {
-    pub fn from_commit(commit: &CommitEvent) -> anyhow::Result<Self> {
+    pub fn from_commit(commit: &CommitEvent) -> Result<Self, RepostEventError> {
         let raw_record = commit
             .record
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Invalid repost record: missing record body"))?;
-        let wire: RepostWire = serde_json::from_value(raw_record.clone())
-            .map_err(|e| anyhow::anyhow!("Invalid repost record: {}", e))?;
+            .ok_or(RepostEventError::MissingRecordBody)?;
+        let wire: RepostWire = serde_json::from_value(raw_record.clone())?;
 
         if wire.subject.uri.is_empty() {
-            return Err(anyhow::anyhow!("Invalid repost record: empty subject URI"));
+            return Err(RepostEventError::EmptySubjectUri);
         }
 
         Ok(Self {
@@ -413,6 +442,7 @@ impl RepostCreateEvent {
 mod tests {
     use super::*;
     use atproto_jetstream::Operation;
+    use std::error::Error as StdError;
 
     fn commit_with_record(
         did: &str,
@@ -453,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn from_commit_extracts_skyblur_meta() -> anyhow::Result<()> {
+    fn from_commit_extracts_skyblur_meta() -> Result<(), Box<dyn StdError>> {
         let event = PostCreateEvent::from_commit(&post_commit(
             "did:plc:iba6craltg5onugrgwcwfizi",
             skyblur_record_json(),
@@ -471,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn from_commit_without_skyblur_yields_none() -> anyhow::Result<()> {
+    fn from_commit_without_skyblur_yields_none() -> Result<(), Box<dyn StdError>> {
         let event = PostCreateEvent::from_commit(&post_commit(
             "did:plc:abc",
             serde_json::json!({
@@ -492,11 +522,11 @@ mod tests {
             None,
         ));
 
-        assert!(result.is_err());
+        assert!(matches!(result, Err(PostEventError::MissingRecordBody)));
     }
 
     #[test]
-    fn from_commit_rejects_half_present_skyblur() -> anyhow::Result<()> {
+    fn from_commit_rejects_half_present_skyblur() {
         let result = PostCreateEvent::from_commit(&post_commit(
             "did:plc:abc",
             serde_json::json!({
@@ -506,12 +536,14 @@ mod tests {
             }),
         ));
 
-        assert!(result.is_err());
-        Ok(())
+        assert!(matches!(
+            result,
+            Err(PostEventError::IncompleteSkyblurFields)
+        ));
     }
 
     #[test]
-    fn from_commit_rejects_invalid_skyblur_uri() -> anyhow::Result<()> {
+    fn from_commit_rejects_invalid_skyblur_uri() {
         let result = PostCreateEvent::from_commit(&post_commit(
             "did:plc:abc",
             serde_json::json!({
@@ -522,28 +554,36 @@ mod tests {
             }),
         ));
 
-        assert!(result.is_err());
-        Ok(())
+        assert!(matches!(
+            result,
+            Err(PostEventError::InvalidSkyblur(
+                SkyblurUriError::InvalidUri { .. }
+            ))
+        ));
     }
 
     #[test]
-    fn from_commit_rejects_non_skyblur_collection_uri() -> anyhow::Result<()> {
+    fn from_commit_rejects_non_skyblur_collection_uri() {
         let result = PostCreateEvent::from_commit(&post_commit(
-            "did:plc:abc",
+            "did:plc:iba6craltg5onugrgwcwfizi",
             serde_json::json!({
                 "text": "broken post",
                 "createdAt": "2026-08-30T13:01:41.190Z",
-                "uk.skyblur.post.uri": "at://did:plc:abc/app.bsky.feed.post/xyz",
+                "uk.skyblur.post.uri": "at://did:plc:iba6craltg5onugrgwcwfizi/app.bsky.feed.post/3much6qlnokok",
                 "uk.skyblur.post.visibility": "public",
             }),
         ));
 
-        assert!(result.is_err());
-        Ok(())
+        assert!(matches!(
+            result,
+            Err(PostEventError::InvalidSkyblur(
+                SkyblurUriError::WrongCollection(_)
+            ))
+        ));
     }
 
     #[test]
-    fn skyblur_meta_roundtrips_through_queue_json() -> anyhow::Result<()> {
+    fn skyblur_meta_roundtrips_through_queue_json() -> Result<(), Box<dyn StdError>> {
         let event = PostCreateEvent::from_commit(&post_commit(
             "did:plc:iba6craltg5onugrgwcwfizi",
             skyblur_record_json(),
@@ -564,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn jetstream_v1_queued_events_with_time_us_deserialize() -> anyhow::Result<()> {
+    fn jetstream_v1_queued_events_with_time_us_deserialize() -> Result<(), Box<dyn StdError>> {
         let jetstream_v1_post = serde_json::json!({
             "type": "app.bsky.feed.post",
             "did": "did:plc:abc",
@@ -605,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn repost_from_commit_extracts_subject() -> anyhow::Result<()> {
+    fn repost_from_commit_extracts_subject() -> Result<(), Box<dyn StdError>> {
         let event = RepostCreateEvent::from_commit(&repost_commit(
             "did:plc:reposter",
             repost_record_json(),
@@ -628,7 +668,7 @@ mod tests {
             None,
         ));
 
-        assert!(result.is_err());
+        assert!(matches!(result, Err(RepostEventError::MissingRecordBody)));
     }
 
     #[test]
@@ -641,11 +681,11 @@ mod tests {
             }),
         ));
 
-        assert!(result.is_err());
+        assert!(matches!(result, Err(RepostEventError::Deserialize(_))));
     }
 
     #[test]
-    fn repost_roundtrips_through_queue_json() -> anyhow::Result<()> {
+    fn repost_roundtrips_through_queue_json() -> Result<(), Box<dyn StdError>> {
         let event = RepostCreateEvent::from_commit(&repost_commit(
             "did:plc:reposter",
             repost_record_json(),

@@ -1,3 +1,4 @@
+use sqlx::Error as SqlxError;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions};
 
 pub type DbPool = MySqlPool;
@@ -8,7 +9,7 @@ pub async fn create_pool(
     user: &str,
     password: &str,
     database: &str,
-) -> anyhow::Result<MySqlPool> {
+) -> Result<MySqlPool, SqlxError> {
     let options = MySqlConnectOptions::new()
         .host(host)
         .port(port)

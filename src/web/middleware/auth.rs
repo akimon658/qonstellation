@@ -1,11 +1,21 @@
 use http::header::{COOKIE, HeaderMap};
+use jsonwebtoken::errors::Error as JwtError;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
+use thiserror::Error;
 use tower_cookies::Cookie;
 use tower_cookies::cookie::SameSite;
 
 const COOKIE_NAME: &str = "qonstellation_session";
+
+#[derive(Debug, Error)]
+pub enum AuthError {
+    #[error("System time error: {0}")]
+    SystemTime(#[from] SystemTimeError),
+    #[error(transparent)]
+    Jwt(#[from] JwtError),
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {
@@ -14,11 +24,8 @@ pub struct Claims {
     pub iat: usize,
 }
 
-pub fn create_token(user_id: &str, secret: &[u8]) -> anyhow::Result<String> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| anyhow::anyhow!("System time error: {e}"))?
-        .as_secs() as usize;
+pub fn create_token(user_id: &str, secret: &[u8]) -> Result<String, AuthError> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as usize;
 
     let claims = Claims {
         user_id: user_id.to_string(),
@@ -33,7 +40,7 @@ pub fn create_token(user_id: &str, secret: &[u8]) -> anyhow::Result<String> {
     )?)
 }
 
-pub fn verify_token(token: &str, secret: &[u8]) -> anyhow::Result<String> {
+pub fn verify_token(token: &str, secret: &[u8]) -> Result<String, JwtError> {
     let decoded = decode::<Claims>(
         token,
         &DecodingKey::from_secret(secret)?,
@@ -68,9 +75,10 @@ pub fn build_session_cookie(token: &str) -> Cookie<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error as StdError;
 
     #[test]
-    fn creates_and_verifies_token() -> anyhow::Result<()> {
+    fn creates_and_verifies_token() -> Result<(), Box<dyn StdError>> {
         let secret = b"test-secret-key";
         let token = create_token("user-123", secret)?;
         let user_id = verify_token(&token, secret)?;
@@ -80,7 +88,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_token_with_wrong_secret() -> anyhow::Result<()> {
+    fn rejects_token_with_wrong_secret() -> Result<(), Box<dyn StdError>> {
         let token = create_token("user-123", b"secret-a")?;
 
         assert!(verify_token(&token, b"secret-b").is_err());
@@ -88,7 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_secret() -> anyhow::Result<()> {
+    fn rejects_empty_secret() -> Result<(), Box<dyn StdError>> {
         assert!(create_token("user-123", b"").is_err());
 
         let token = create_token("user-123", b"valid-secret")?;

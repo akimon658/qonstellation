@@ -3,10 +3,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atproto_record::aturi::ATURI;
+use image::ImageError;
+use reqwest::Error as ReqwestError;
+use sqlx::Error as SqlxError;
+use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
-use uuid::Uuid;
+use uuid::{Error as UuidError, Uuid};
 
 use crate::app_config::config::Config;
 use crate::database::DbPool;
@@ -14,11 +18,62 @@ use crate::model::bluesky_types::{build_at_proto_uri, get_bluesky_post_url};
 use crate::model::post_event::{
     MediaEmbed, PostCreateEvent, PostEmbed, QueuedEventType, RepostCreateEvent,
 };
-use crate::repository;
+use crate::repository::{self, RepositoryError};
+use crate::service::bluesky_client::BlueskyClientError;
+use crate::service::file_uploader::FileUploadError;
+use crate::service::message_builder::MessageBuildError;
 use crate::service::{bluesky_client, file_uploader, message_builder};
 
 const MAX_RETRY: usize = 25;
 const MAX_TIMEOUT_MS: u64 = 60 * 60 * 1000;
+
+#[derive(Debug, Error)]
+enum WorkerError {
+    #[error(transparent)]
+    Database(#[from] SqlxError),
+    #[error("Failed to parse queued event: {0}")]
+    ParseQueuedEvent(#[source] serde_json::Error),
+    #[error("Failed to load user setting for {did}: {source}")]
+    LoadUserSetting {
+        did: String,
+        #[source]
+        source: RepositoryError,
+    },
+    #[error("Failed to download {media_kind} blob {cid}: {source}")]
+    DownloadBlob {
+        media_kind: &'static str,
+        cid: String,
+        #[source]
+        source: BlueskyClientError,
+    },
+    #[error("Failed to resize image {cid}: {source}")]
+    ResizeImage {
+        cid: String,
+        #[source]
+        source: ImageError,
+    },
+    #[error("Failed to upload {media_kind} {cid}: {source}")]
+    UploadMedia {
+        media_kind: &'static str,
+        cid: String,
+        #[source]
+        source: FileUploadError,
+    },
+    #[error(transparent)]
+    BuildMessage(#[from] MessageBuildError),
+    #[error(transparent)]
+    PostHttp(#[from] ReqwestError),
+    #[error("Failed to post message: {0}")]
+    PostApiError(String),
+    #[error("Missing message ID in response")]
+    MissingMessageId,
+    #[error("Invalid message ID format '{message_id}': {source}")]
+    InvalidMessageId {
+        message_id: String,
+        #[source]
+        source: UuidError,
+    },
+}
 
 #[derive(Clone)]
 pub struct Worker {
@@ -145,7 +200,7 @@ impl Worker {
     async fn process_next_event(
         &self,
         bluesky_client: &bluesky_client::BlueskyClient,
-    ) -> anyhow::Result<bool> {
+    ) -> Result<bool, WorkerError> {
         let event = match repository::queued_event::get_oldest_queued_event(&self.pool).await? {
             Some(e) => e,
             None => return Ok(false),
@@ -154,7 +209,7 @@ impl Worker {
         info!("Processing queued event id={}", event.id);
 
         let event_type: QueuedEventType = serde_json::from_value(event.event_json.clone())
-            .map_err(|e| anyhow::anyhow!("Failed to parse queued event: {}", e))?;
+            .map_err(WorkerError::ParseQueuedEvent)?;
 
         match event_type {
             QueuedEventType::Post(post_event) => {
@@ -172,20 +227,15 @@ impl Worker {
         post_event: &PostCreateEvent,
         event_id: i64,
         bluesky_client: &bluesky_client::BlueskyClient,
-    ) -> anyhow::Result<bool> {
+    ) -> Result<bool, WorkerError> {
         let did = &post_event.did;
         let rkey = &post_event.rkey;
         let record = &post_event.record;
 
         let (user_id, target_channel_id) =
             match repository::user::get_user_setting_by_did(&self.pool, did).await {
-                Ok(setting) => setting,
-                Err(e)
-                    if matches!(
-                        e.downcast_ref::<sqlx::Error>(),
-                        Some(sqlx::Error::RowNotFound)
-                    ) =>
-                {
+                Ok(Some(setting)) => setting,
+                Ok(None) => {
                     warn!(
                         "No user setting found for DID {}, dropping event {}",
                         did, event_id
@@ -193,13 +243,12 @@ impl Worker {
                     repository::queued_event::delete_queued_event(&self.pool, event_id).await?;
                     return Ok(true);
                 }
-                Err(e) => {
+                Err(source) => {
                     // Transient DB error: retry without deleting.
-                    return Err(anyhow::anyhow!(
-                        "Failed to load user setting for {}: {}",
-                        did,
-                        e
-                    ));
+                    return Err(WorkerError::LoadUserSetting {
+                        did: did.clone(),
+                        source,
+                    });
                 }
             };
 
@@ -313,19 +362,14 @@ impl Worker {
         &self,
         repost_event: &RepostCreateEvent,
         event_id: i64,
-    ) -> anyhow::Result<bool> {
+    ) -> Result<bool, WorkerError> {
         let did = &repost_event.did;
         let rkey = &repost_event.rkey;
 
         let (user_id, target_channel_id) =
             match repository::user::get_user_setting_by_did(&self.pool, did).await {
-                Ok(setting) => setting,
-                Err(e)
-                    if matches!(
-                        e.downcast_ref::<sqlx::Error>(),
-                        Some(sqlx::Error::RowNotFound)
-                    ) =>
-                {
+                Ok(Some(setting)) => setting,
+                Ok(None) => {
                     warn!(
                         "No user setting found for DID {}, dropping event {}",
                         did, event_id
@@ -333,13 +377,12 @@ impl Worker {
                     repository::queued_event::delete_queued_event(&self.pool, event_id).await?;
                     return Ok(true);
                 }
-                Err(e) => {
+                Err(source) => {
                     // Transient DB error: retry without deleting.
-                    return Err(anyhow::anyhow!(
-                        "Failed to load user setting for {}: {}",
-                        did,
-                        e
-                    ));
+                    return Err(WorkerError::LoadUserSetting {
+                        did: did.clone(),
+                        source,
+                    });
                 }
             };
 
@@ -396,13 +439,19 @@ impl Worker {
         cid: &str,
         channel_id: &str,
         access_token: &str,
-    ) -> anyhow::Result<String> {
-        let data = bluesky_client
-            .get_blob(did, cid)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to download image blob {cid}: {e}"))?;
-        let (resized, filename, content_type) = file_uploader::resize_image(&data)
-            .map_err(|e| anyhow::anyhow!("Failed to resize image {cid}: {e}"))?;
+    ) -> Result<String, WorkerError> {
+        let data = bluesky_client.get_blob(did, cid).await.map_err(|source| {
+            WorkerError::DownloadBlob {
+                media_kind: "image",
+                cid: cid.to_string(),
+                source,
+            }
+        })?;
+        let (resized, filename, content_type) =
+            file_uploader::resize_image(&data).map_err(|source| WorkerError::ResizeImage {
+                cid: cid.to_string(),
+                source,
+            })?;
         file_uploader::upload_file(
             &self.http_client,
             &self.config,
@@ -413,7 +462,11 @@ impl Worker {
             access_token,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to upload image {cid}: {e}"))
+        .map_err(|source| WorkerError::UploadMedia {
+            media_kind: "image",
+            cid: cid.to_string(),
+            source,
+        })
     }
 
     async fn fetch_and_upload_video(
@@ -423,11 +476,14 @@ impl Worker {
         cid: &str,
         channel_id: &str,
         access_token: &str,
-    ) -> anyhow::Result<String> {
-        let data = bluesky_client
-            .get_blob(did, cid)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to download video blob {cid}: {e}"))?;
+    ) -> Result<String, WorkerError> {
+        let data = bluesky_client.get_blob(did, cid).await.map_err(|source| {
+            WorkerError::DownloadBlob {
+                media_kind: "video",
+                cid: cid.to_string(),
+                source,
+            }
+        })?;
         file_uploader::upload_file(
             &self.http_client,
             &self.config,
@@ -438,7 +494,11 @@ impl Worker {
             access_token,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to upload video {cid}: {e}"))
+        .map_err(|source| WorkerError::UploadMedia {
+            media_kind: "video",
+            cid: cid.to_string(),
+            source,
+        })
     }
 }
 
@@ -448,7 +508,7 @@ async fn post_to_traq(
     channel_id: &str,
     content: &str,
     access_token: &str,
-) -> anyhow::Result<Uuid> {
+) -> Result<Uuid, WorkerError> {
     let url = format!(
         "{}/api/v3/channels/{}/messages",
         config.traq_base_url, channel_id
@@ -467,16 +527,16 @@ async fn post_to_traq(
 
     if !response.status().is_success() {
         let text = response.text().await?;
-        return Err(anyhow::anyhow!("Failed to post message: {}", text));
+        return Err(WorkerError::PostApiError(text));
     }
 
     let json: serde_json::Value = response.json().await?;
-    let message_id = json["id"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing message ID in response"))?;
+    let message_id = json["id"].as_str().ok_or(WorkerError::MissingMessageId)?;
 
-    Uuid::parse_str(message_id)
-        .map_err(|e| anyhow::anyhow!("Invalid message ID format '{}': {}", message_id, e))
+    Uuid::parse_str(message_id).map_err(|source| WorkerError::InvalidMessageId {
+        message_id: message_id.to_string(),
+        source,
+    })
 }
 
 fn calculate_backoff(attempt: usize) -> Duration {

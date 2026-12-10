@@ -2,13 +2,32 @@ use std::cmp::Reverse;
 use std::str::FromStr;
 
 use atproto_record::aturi::ATURI;
+use atproto_record::errors::AturiError;
+use reqwest::{Error as ReqwestError, StatusCode};
+use thiserror::Error;
 
 use crate::app_config::config::Config;
 use crate::database::DbPool;
 use crate::model::bluesky_types::{get_bluesky_post_url, get_bluesky_post_url_from_str};
 use crate::model::post_event::{Facet, FacetFeature, PostEmbed, PostRecord, SkyblurVisibility};
-use crate::repository;
+use crate::repository::{self, RepositoryError};
 use crate::service::skyblur;
+
+#[derive(Debug, Error)]
+pub enum MessageBuildError {
+    #[error(transparent)]
+    Repository(#[from] RepositoryError),
+    #[error("Failed to fetch latest message: {0}")]
+    FetchLatestMessage(#[source] ReqwestError),
+    #[error("Failed to fetch latest message: status {status}: {body}")]
+    LatestMessageStatus { status: StatusCode, body: String },
+    #[error("Failed to parse latest message: {0}")]
+    ParseLatestMessage(#[source] ReqwestError),
+    #[error("Invalid post URI: {0}")]
+    InvalidPostUri(#[source] AturiError),
+    #[error("Invalid embedded record URI: {0}")]
+    InvalidEmbeddedRecordUri(#[source] AturiError),
+}
 
 pub struct MessageBuilder {
     target_channel_id: String,
@@ -30,7 +49,7 @@ impl MessageBuilder {
         http_client: &reqwest::Client,
         record: &PostRecord,
         file_ids: Option<&[String]>,
-    ) -> anyhow::Result<String> {
+    ) -> Result<String, MessageBuildError> {
         // Skyblur posts need special handling before the generic flow:
         // - `public`: restore the original text and convert `[hidden]` ranges
         //   to traQ spoilers (`!!hidden!!`). The restored text replaces the
@@ -59,7 +78,7 @@ impl MessageBuilder {
 
         let mut text = match restored_text {
             Some(restored) => restored,
-            None => extract_text(record)?,
+            None => extract_text(record),
         };
 
         if let Some(ids) = file_ids
@@ -101,7 +120,10 @@ impl MessageBuilder {
                     None
                 }
             } else {
-                Some(get_bluesky_post_url_from_str(parent_uri)?)
+                Some(
+                    get_bluesky_post_url_from_str(parent_uri)
+                        .map_err(MessageBuildError::InvalidPostUri)?,
+                )
             };
 
             if let Some(url) = url_to_append {
@@ -116,8 +138,8 @@ impl MessageBuilder {
         };
 
         if let Some(uri_str) = embedded_record_uri_str {
-            let embedded_record_uri = ATURI::from_str(uri_str)
-                .map_err(|e| anyhow::anyhow!("Invalid embedded record URI: {e}"))?;
+            let embedded_record_uri =
+                ATURI::from_str(uri_str).map_err(MessageBuildError::InvalidEmbeddedRecordUri)?;
 
             if embedded_record_uri.collection == "app.bsky.feed.post" {
                 let traq_message_id =
@@ -137,7 +159,7 @@ impl MessageBuilder {
     }
 }
 
-fn extract_text(record: &PostRecord) -> anyhow::Result<String> {
+fn extract_text(record: &PostRecord) -> String {
     let mut text_bytes = record.text.as_bytes().to_vec();
 
     if let Some(ref facets) = record.facets
@@ -175,7 +197,7 @@ fn extract_text(record: &PostRecord) -> anyhow::Result<String> {
         }
     }
 
-    Ok(String::from_utf8_lossy(&text_bytes).to_string())
+    String::from_utf8_lossy(&text_bytes).to_string()
 }
 
 fn append_url(text: &mut String, url: &str) {
@@ -196,7 +218,7 @@ async fn get_latest_message_id(
     traq_base_url: &str,
     channel_id: &str,
     access_token: &str,
-) -> anyhow::Result<Option<String>> {
+) -> Result<Option<String>, MessageBuildError> {
     let url = format!("{traq_base_url}/api/v3/channels/{channel_id}/messages?limit=1");
 
     let response = http_client
@@ -204,20 +226,18 @@ async fn get_latest_message_id(
         .bearer_auth(access_token)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to fetch latest message: {e}"))?;
+        .map_err(MessageBuildError::FetchLatestMessage)?;
 
     if !response.status().is_success() {
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        return Err(anyhow::anyhow!(
-            "Failed to fetch latest message: status {status}: {text}"
-        ));
+        let body = response.text().await.unwrap_or_default();
+        return Err(MessageBuildError::LatestMessageStatus { status, body });
     }
 
     let json: serde_json::Value = response
         .json()
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to parse latest message: {e}"))?;
+        .map_err(MessageBuildError::ParseLatestMessage)?;
     let id = json
         .as_array()
         .and_then(|a| a.first())

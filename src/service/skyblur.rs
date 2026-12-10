@@ -15,10 +15,13 @@
 use std::time::Duration;
 
 use atproto_identity::{
+    errors::{PLCDIDError, WebDIDError},
     plc,
-    reqwest::{Client as IdentityHttpClient, redirect::Policy},
+    reqwest::{Client as IdentityHttpClient, Error as IdentityHttpError, redirect::Policy},
     web,
 };
+use reqwest::Error as ReqwestError;
+use thiserror::Error;
 use tokio::sync::OnceCell;
 
 use crate::model::post_event::{SKYBLUR_COLLECTION, SkyblurMeta};
@@ -26,6 +29,40 @@ use crate::model::post_event::{SKYBLUR_COLLECTION, SkyblurMeta};
 const SKYBLUR_POST_PAGE_BASE: &str = "https://skyblur.uk/post";
 
 static IDENTITY_HTTP_CLIENT: OnceCell<IdentityHttpClient> = OnceCell::const_new();
+
+#[derive(Debug, Error)]
+pub enum SkyblurError {
+    #[error("Failed to build DID resolution HTTP client: {0}")]
+    BuildHttpClient(#[source] IdentityHttpError),
+    #[error("Failed to resolve DID {did}: {source}")]
+    ResolvePlcDid {
+        did: String,
+        #[source]
+        source: PLCDIDError,
+    },
+    #[error("Failed to resolve DID {did}: {source}")]
+    ResolveWebDid {
+        did: String,
+        #[source]
+        source: WebDIDError,
+    },
+    #[error("Unsupported DID method: {0}")]
+    UnsupportedDidMethod(String),
+    #[error("No PDS endpoint found for {0}")]
+    MissingPdsEndpoint(String),
+    #[error("Failed to fetch Skyblur record {uri}: {source}")]
+    FetchRecord {
+        uri: String,
+        #[source]
+        source: ReqwestError,
+    },
+    #[error("Failed to parse Skyblur record {uri}: {source}")]
+    ParseRecord {
+        uri: String,
+        #[source]
+        source: ReqwestError,
+    },
+}
 
 /// Subset of the `uk.skyblur.post` record value we care about.
 ///
@@ -115,38 +152,44 @@ pub fn convert_brackets_to_traq_spoiler(text: &str) -> String {
     output
 }
 
-async fn identity_http_client() -> anyhow::Result<&'static IdentityHttpClient> {
+async fn identity_http_client() -> Result<&'static IdentityHttpClient, SkyblurError> {
     IDENTITY_HTTP_CLIENT
         .get_or_try_init(|| async {
             IdentityHttpClient::builder()
                 .redirect(Policy::none())
                 .timeout(Duration::from_secs(10))
                 .build()
-                .map_err(|e| anyhow::anyhow!("Failed to build DID resolution HTTP client: {e}"))
+                .map_err(SkyblurError::BuildHttpClient)
         })
         .await
 }
 
-async fn resolve_pds_endpoint(did: &str) -> anyhow::Result<String> {
+async fn resolve_pds_endpoint(did: &str) -> Result<String, SkyblurError> {
     let http_client = identity_http_client().await?;
 
     let doc = if did.starts_with("did:plc:") {
         plc::query(http_client, "plc.directory", did)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to resolve DID {did}: {e}"))?
+            .map_err(|source| SkyblurError::ResolvePlcDid {
+                did: did.to_string(),
+                source,
+            })?
     } else if did.starts_with("did:web:") {
         web::query(http_client, did)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to resolve DID {did}: {e}"))?
+            .map_err(|source| SkyblurError::ResolveWebDid {
+                did: did.to_string(),
+                source,
+            })?
     } else {
-        return Err(anyhow::anyhow!("Unsupported DID method: {did}"));
+        return Err(SkyblurError::UnsupportedDidMethod(did.to_string()));
     };
 
     doc.pds_endpoints()
         .first()
         .copied()
         .map(String::from)
-        .ok_or_else(|| anyhow::anyhow!("No PDS endpoint found for {did}"))
+        .ok_or_else(|| SkyblurError::MissingPdsEndpoint(did.to_string()))
 }
 
 /// Fetches the original (unmasked, `[...]`-annotated) text of a `public`
@@ -154,7 +197,7 @@ async fn resolve_pds_endpoint(did: &str) -> anyhow::Result<String> {
 pub async fn fetch_public_original_text(
     http_client: &reqwest::Client,
     meta: &SkyblurMeta,
-) -> anyhow::Result<String> {
+) -> Result<String, SkyblurError> {
     let pds = resolve_pds_endpoint(&meta.repo).await?;
 
     let output: GetRecordOutput = http_client
@@ -166,12 +209,21 @@ pub async fn fetch_public_original_text(
         ])
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to fetch Skyblur record {}: {e}", meta.uri()))?
+        .map_err(|source| SkyblurError::FetchRecord {
+            uri: meta.uri(),
+            source,
+        })?
         .error_for_status()
-        .map_err(|e| anyhow::anyhow!("Failed to fetch Skyblur record {}: {e}", meta.uri()))?
+        .map_err(|source| SkyblurError::FetchRecord {
+            uri: meta.uri(),
+            source,
+        })?
         .json()
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to parse Skyblur record {}: {e}", meta.uri()))?;
+        .map_err(|source| SkyblurError::ParseRecord {
+            uri: meta.uri(),
+            source,
+        })?;
 
     Ok(output.value.text)
 }
@@ -190,27 +242,25 @@ mod tests {
     }
 
     #[test]
-    fn converts_bracketed_ranges_to_traq_spoiler() -> anyhow::Result<()> {
+    fn converts_bracketed_ranges_to_traq_spoiler() {
         assert_eq!(
             convert_brackets_to_traq_spoiler(
                 "ワルプルギスの廻天、[ほげほげ]好きなんだけど、[ふがふが]"
             ),
             "ワルプルギスの廻天、!!ほげほげ!!好きなんだけど、!!ふがふが!!"
         );
-        Ok(())
     }
 
     #[test]
-    fn converts_multiline_bracketed_range_as_a_whole() -> anyhow::Result<()> {
+    fn converts_multiline_bracketed_range_as_a_whole() {
         assert_eq!(
             convert_brackets_to_traq_spoiler("見出し\n[秘密の本文\n続き]"),
             "見出し\n!!秘密の本文\n続き!!"
         );
-        Ok(())
     }
 
     #[test]
-    fn leaves_unclosed_and_nested_brackets_untouched() -> anyhow::Result<()> {
+    fn leaves_unclosed_and_nested_brackets_untouched() {
         assert_eq!(
             convert_brackets_to_traq_spoiler("これは[秘密です"),
             "これは[秘密です"
@@ -223,11 +273,10 @@ mod tests {
             convert_brackets_to_traq_spoiler("括弧なしです"),
             "括弧なしです"
         );
-        Ok(())
     }
 
     #[test]
-    fn escapes_literal_exclamation_marks() -> anyhow::Result<()> {
+    fn escapes_literal_exclamation_marks() {
         assert_eq!(
             convert_brackets_to_traq_spoiler("これは!!テストです"),
             "これは\\!!テストです"
@@ -237,19 +286,17 @@ mod tests {
             "!!秘密\\!!です!!"
         );
         assert_eq!(convert_brackets_to_traq_spoiler("!![秘密]"), "\\!!!!秘密!!");
-        Ok(())
     }
 
     #[test]
-    fn removes_empty_brackets() -> anyhow::Result<()> {
+    fn removes_empty_brackets() {
         assert_eq!(convert_brackets_to_traq_spoiler("空[]です"), "空です");
         assert_eq!(convert_brackets_to_traq_spoiler("[]"), "");
         assert_eq!(convert_brackets_to_traq_spoiler("[]空[]です"), "空です");
-        Ok(())
     }
 
     #[test]
-    fn builds_skyblur_page_url() -> anyhow::Result<()> {
+    fn builds_skyblur_page_url() {
         let meta = test_meta(
             "did:plc:iba6craltg5onugrgwcwfizi",
             "3much6qlnokok",
@@ -260,6 +307,5 @@ mod tests {
             skyblur_page_url(&meta),
             "https://skyblur.uk/post/did:plc:iba6craltg5onugrgwcwfizi/3much6qlnokok".to_string()
         );
-        Ok(())
     }
 }
