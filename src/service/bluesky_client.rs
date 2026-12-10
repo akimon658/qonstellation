@@ -64,7 +64,7 @@ impl XrpcClient for ReqwestXrpcClient {
 #[derive(Debug, Error)]
 pub enum BlueskyClientError {
     #[error("Failed to build HTTP client: {0}")]
-    BuildHttpClient(#[from] ReqwestError),
+    BuildHttpClient(#[source] ReqwestError),
     #[error("Failed to login: {0}")]
     Login(#[source] Box<XrpcError<CreateSessionError>>),
     #[error("Invalid CID: {0}")]
@@ -130,7 +130,8 @@ impl BlueskyClient {
     async fn build_agent(
         credentials: &BlueskyCredentials,
     ) -> Result<Arc<BlueskyAgent>, BlueskyClientError> {
-        let xrpc_client = ReqwestXrpcClient::new(credentials.hosting_provider.clone())?;
+        let xrpc_client = ReqwestXrpcClient::new(credentials.hosting_provider.clone())
+            .map_err(BlueskyClientError::BuildHttpClient)?;
         let agent = AtpAgent::new(xrpc_client, MemorySessionStore::default());
 
         agent
