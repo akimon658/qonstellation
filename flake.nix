@@ -13,14 +13,15 @@
         pkgs = import nixpkgs {
           inherit system overlays;
         };
+        cargoToml = pkgs.lib.importTOML ./Cargo.toml;
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "rust-analyzer" "rust-src" ];
         };
       in
       {
         packages.default = pkgs.rustPlatform.buildRustPackage {
-          pname = "qonstellation";
-          version = "0.10.1";
+          pname = cargoToml.package.name;
+          version = cargoToml.package.version;
 
           src = pkgs.lib.fileset.toSource {
             root = ./.;
