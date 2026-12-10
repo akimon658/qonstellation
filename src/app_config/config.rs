@@ -12,9 +12,9 @@ pub enum ConfigError {
         source: env::VarError,
     },
     #[error("QONSTELLATION_JWT_SECRET is not valid base64: {0}")]
-    InvalidJwtSecret(#[from] DecodeError),
+    InvalidJwtSecret(#[source] DecodeError),
     #[error("DB_PORT is not a valid port number: {0}")]
-    InvalidDbPort(#[from] ParseIntError),
+    InvalidDbPort(#[source] ParseIntError),
 }
 
 fn required_env(name: &'static str) -> Result<String, ConfigError> {
@@ -40,7 +40,9 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         let jwt_secret_b64 = required_env("QONSTELLATION_JWT_SECRET")?;
-        let jwt_secret = general_purpose::STANDARD.decode(&jwt_secret_b64)?;
+        let jwt_secret = general_purpose::STANDARD
+            .decode(&jwt_secret_b64)
+            .map_err(ConfigError::InvalidJwtSecret)?;
 
         Ok(Self {
             bluesky_account_identifier: required_env("BLUESKY_ACCOUNT_IDENTIFIER")?,
@@ -50,7 +52,8 @@ impl Config {
             db_host: env::var("DB_HOST").unwrap_or_else(|_| "localhost".to_string()),
             db_port: env::var("DB_PORT")
                 .unwrap_or_else(|_| "3306".to_string())
-                .parse()?,
+                .parse()
+                .map_err(ConfigError::InvalidDbPort)?,
             db_user: env::var("DB_USER").unwrap_or_else(|_| "root".to_string()),
             db_password: env::var("DB_PASSWORD").unwrap_or_else(|_| "password".to_string()),
             db_name: env::var("DB_NAME").unwrap_or_else(|_| "qonstellation".to_string()),

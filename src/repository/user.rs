@@ -15,14 +15,17 @@ pub async fn get_all_dids(pool: &DbPool) -> Result<Vec<String>, SqlxError> {
 pub async fn get_user_setting_by_did(
     pool: &DbPool,
     did: &str,
-) -> Result<(Uuid, Uuid), RepositoryError> {
+) -> Result<Option<(Uuid, Uuid)>, RepositoryError> {
     let row = sqlx::query!(
         "SELECT user_id, target_channel_id FROM user_settings WHERE did = ?",
         did
     )
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
 
+    let Some(row) = row else {
+        return Ok(None);
+    };
     let user_id =
         Uuid::from_slice(&row.user_id).map_err(|source| RepositoryError::InvalidUuid {
             column: "user_id",
@@ -34,7 +37,7 @@ pub async fn get_user_setting_by_did(
             source,
         }
     })?;
-    Ok((user_id, target_channel_id))
+    Ok(Some((user_id, target_channel_id)))
 }
 
 pub async fn get_user_setting_by_user_id(

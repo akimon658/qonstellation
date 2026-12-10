@@ -386,16 +386,11 @@ impl EventSink for JetstreamEventHandler {
 
 impl JetstreamEventHandler {
     async fn enqueue_event(&self, event: &QueuedEventType) -> Result<(), EnqueueError> {
-        let json = serde_json::to_value(event).map_err(|e| {
-            error!("Error handling Jetstream event: {}", e);
-            EnqueueError::Serialize(e)
-        })?;
+        let json = serde_json::to_value(event)
+            .inspect_err(|e| error!("Error handling Jetstream event: {}", e))?;
         queued_event::add_queued_event(&self.pool, &json)
             .await
-            .map_err(|e| {
-                error!("Error handling Jetstream event: {}", e);
-                EnqueueError::Database(e)
-            })?;
+            .inspect_err(|e| error!("Error handling Jetstream event: {}", e))?;
         self.notify.notify_one();
         Ok(())
     }

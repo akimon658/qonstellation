@@ -1,4 +1,7 @@
 disallowed-methods = [
   { path = "core::any::Any::downcast_ref", reason = "Use typed errors instead of downcasting" },
+  { path = "core::any::Any::downcast_mut", reason = "Use typed errors instead of downcasting" },
   { path = "core::error::Error::downcast_ref", reason = "Use typed errors instead of downcasting" },
+  { path = "core::error::Error::downcast_mut", reason = "Use typed errors instead of downcasting" },
+  { path = "alloc::boxed::Box::downcast", reason = "Use typed errors instead of downcasting" },
 ]

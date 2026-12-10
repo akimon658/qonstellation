@@ -13,6 +13,7 @@ use sqlx::Error as SqlxError;
 use sqlx::migrate::MigrateError;
 use std::io;
 use std::net::SocketAddr;
+use std::process::ExitCode;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::{
@@ -44,11 +45,21 @@ enum StartupError {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), StartupError> {
+async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), StartupError> {
     aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| StartupError::CryptoProvider)?;

@@ -82,7 +82,7 @@ pub enum SelfThreadFailure {
     #[error("Invalid parent_height: {0}")]
     InvalidParentHeight(String),
     #[error(transparent)]
-    Relogin(#[from] BlueskyClientError),
+    Relogin(BlueskyClientError),
     #[error("Failed to get post thread: {0}")]
     GetPostThread(#[source] Box<XrpcError<GetPostThreadError>>),
 }

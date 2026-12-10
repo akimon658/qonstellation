@@ -522,7 +522,7 @@ mod tests {
             None,
         ));
 
-        assert!(result.is_err());
+        assert!(matches!(result, Err(PostEventError::MissingRecordBody)));
     }
 
     #[test]
@@ -536,7 +536,10 @@ mod tests {
             }),
         ));
 
-        assert!(result.is_err());
+        assert!(matches!(
+            result,
+            Err(PostEventError::IncompleteSkyblurFields)
+        ));
     }
 
     #[test]
@@ -551,22 +554,32 @@ mod tests {
             }),
         ));
 
-        assert!(result.is_err());
+        assert!(matches!(
+            result,
+            Err(PostEventError::InvalidSkyblur(
+                SkyblurUriError::InvalidUri { .. }
+            ))
+        ));
     }
 
     #[test]
     fn from_commit_rejects_non_skyblur_collection_uri() {
         let result = PostCreateEvent::from_commit(&post_commit(
-            "did:plc:abc",
+            "did:plc:iba6craltg5onugrgwcwfizi",
             serde_json::json!({
                 "text": "broken post",
                 "createdAt": "2026-08-30T13:01:41.190Z",
-                "uk.skyblur.post.uri": "at://did:plc:abc/app.bsky.feed.post/xyz",
+                "uk.skyblur.post.uri": "at://did:plc:iba6craltg5onugrgwcwfizi/app.bsky.feed.post/3much6qlnokok",
                 "uk.skyblur.post.visibility": "public",
             }),
         ));
 
-        assert!(result.is_err());
+        assert!(matches!(
+            result,
+            Err(PostEventError::InvalidSkyblur(
+                SkyblurUriError::WrongCollection(_)
+            ))
+        ));
     }
 
     #[test]
@@ -655,7 +668,7 @@ mod tests {
             None,
         ));
 
-        assert!(result.is_err());
+        assert!(matches!(result, Err(RepostEventError::MissingRecordBody)));
     }
 
     #[test]
@@ -668,7 +681,7 @@ mod tests {
             }),
         ));
 
-        assert!(result.is_err());
+        assert!(matches!(result, Err(RepostEventError::Deserialize(_))));
     }
 
     #[test]

@@ -234,8 +234,8 @@ impl Worker {
 
         let (user_id, target_channel_id) =
             match repository::user::get_user_setting_by_did(&self.pool, did).await {
-                Ok(setting) => setting,
-                Err(RepositoryError::Database(SqlxError::RowNotFound)) => {
+                Ok(Some(setting)) => setting,
+                Ok(None) => {
                     warn!(
                         "No user setting found for DID {}, dropping event {}",
                         did, event_id
@@ -368,8 +368,8 @@ impl Worker {
 
         let (user_id, target_channel_id) =
             match repository::user::get_user_setting_by_did(&self.pool, did).await {
-                Ok(setting) => setting,
-                Err(RepositoryError::Database(SqlxError::RowNotFound)) => {
+                Ok(Some(setting)) => setting,
+                Ok(None) => {
                     warn!(
                         "No user setting found for DID {}, dropping event {}",
                         did, event_id
